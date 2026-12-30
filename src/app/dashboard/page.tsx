@@ -1,8 +1,7 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import {
   AlertCircle,
   ArrowRight,
@@ -11,12 +10,15 @@ import {
   Bot,
   CheckCircle2,
   Clock,
+  Database,
+  Download,
   Flame,
   Play,
   Sparkles,
   Target,
   Terminal,
   Trophy,
+  Upload,
   Zap,
 } from "lucide-react";
 import {
@@ -29,7 +31,7 @@ import {
   YAxis,
 } from "recharts";
 import { AppShell } from "@/components/layout/AppShell";
-import { useAuth } from "@/components/providers";
+import { useLocalProgress, useSystemStatus, useToast } from "@/components/providers";
 import { AiModeBadgePill } from "@/components/ai/AiModeSettingsPanel";
 import {
   Badge,
@@ -41,74 +43,230 @@ import {
   ProgressBar,
 } from "@/components/ui/primitives";
 import { computeLevelInfo } from "@/lib/levels";
+import {
+  aggregateWeakTopics,
+  buildActivitySeries,
+  getAchievementsWithStatus,
+  parseProgressBackupJson,
+} from "@/lib/local-storage";
 import { formatMinutes, languageBadgeClasses, languageLabel } from "@/lib/utils";
-import type { DashboardData } from "@/types/codelab";
+import type { CourseLanguage, CourseRecord } from "@/types/codelab";
+
+interface CatalogLessonItem {
+  id: string;
+  slug: string;
+  title: string;
+  course_id: string;
+  course_slug: string;
+  course_title: string;
+  section_title: string;
+  estimated_minutes: number;
+  xp_reward: number;
+  language: CourseLanguage;
+}
 
 export default function DashboardPage() {
-  const router = useRouter();
-  const { user, loading: authLoading } = useAuth();
-  const [data, setData] = useState<DashboardData | null>(null);
+  const { progress, hydrated, importProgressBackup } = useLocalProgress();
+  const { systemStatus } = useSystemStatus();
+  const { toast } = useToast();
+
+  const [courses, setCourses] = useState<CourseRecord[]>([]);
+  const [lessons, setLessons] = useState<CatalogLessonItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [chartRange, setChartRange] = useState<"daily" | "weekly" | "monthly">("daily");
 
-  const loadDashboard = useCallback(async () => {
+  const loadCatalog = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/dashboard", { cache: "no-store" });
-      if (res.status === 401) {
-        router.push("/login");
-        return;
-      }
+      const res = await fetch("/api/courses", { cache: "no-store" });
       if (!res.ok) {
-        const j = await res.json().catch(() => ({}));
-        setError(j.error || "Không thể tải bảng điều khiển.");
+        setError("Không thể tải danh mục khóa học.");
         return;
       }
-      const json = (await res.json()) as DashboardData;
-      setData(json);
+      const json = (await res.json()) as {
+        courses?: CourseRecord[];
+        lessons?: CatalogLessonItem[];
+      };
+      setCourses(json.courses ?? []);
+      setLessons(json.lessons ?? []);
     } catch {
-      setError("Lỗi kết nối máy chủ khi tải Dashboard.");
+      setError("Lỗi kết nối máy chủ khi tải dữ liệu khóa học.");
     } finally {
       setLoading(false);
     }
-  }, [router]);
+  }, []);
 
   useEffect(() => {
-    if (authLoading) return;
-    if (!user) {
-      router.push("/login");
-      return;
-    }
-    const t = setTimeout(() => loadDashboard(), 0);
+    const t = setTimeout(() => {
+      void loadCatalog();
+    }, 0);
     return () => clearTimeout(t);
-  }, [authLoading, user, router, loadDashboard]);
+  }, [loadCatalog]);
 
-  if (authLoading || loading) {
+  const computed = useMemo(() => {
+    const completedLessons = Object.values(progress.lessonProgress).filter(
+      (lp) => lp.status === "completed"
+    ).length;
+
+    const totalLessons = lessons.length;
+
+    const validSubmissions = progress.submissions.filter((s) => s.status !== "Not Configured");
+    const acceptedSubmissions = validSubmissions.filter((s) => s.status === "Accepted");
+    const solvedExercises = new Set(acceptedSubmissions.map((s) => s.exercise_id)).size;
+    const accuracyRate =
+      validSubmissions.length > 0
+        ? Math.round((acceptedSubmissions.length / validSubmissions.length) * 100)
+        : 0;
+
+    // Enrolled courses (sorted by lastAccessedAt desc)
+    const enrolledCourses = courses
+      .filter((c) => Boolean(progress.enrollments[c.id]))
+      .map((c) => {
+        const doneCount = Object.values(progress.lessonProgress).filter(
+          (lp) => lp.courseId === c.id && lp.status === "completed"
+        ).length;
+        const total = c.lesson_count ?? 0;
+        return {
+          ...c,
+          completed_lessons: doneCount,
+          progress_percent: total > 0 ? Math.round((doneCount / total) * 100) : 0,
+          enrolled: true,
+          lastAccessedAt: progress.enrollments[c.id]?.lastAccessedAt ?? "",
+        };
+      })
+      .sort((a, b) => b.lastAccessedAt.localeCompare(a.lastAccessedAt));
+
+    const lessonLookup = new Map(lessons.map((l) => [l.id, l]));
+
+    const inProgressLessons = Object.values(progress.lessonProgress)
+      .filter((lp) => lp.status === "in_progress")
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 6)
+      .map((lp) => {
+        const meta = lessonLookup.get(lp.lessonId);
+        return {
+          lesson_id: lp.lessonId,
+          lesson_slug: meta?.slug ?? lp.lessonSlug,
+          lesson_title: meta?.title ?? lp.lessonTitle ?? lp.lessonSlug,
+          course_slug: meta?.course_slug ?? lp.courseSlug,
+          course_title: meta?.course_title ?? lp.courseTitle ?? "",
+          section_title: meta?.section_title ?? "",
+          language: (meta?.language ?? lp.language ?? "cpp") as CourseLanguage,
+          updated_at: lp.updatedAt,
+        };
+      });
+
+    // Recommended next lessons (unfinished, enrolled courses first)
+    const recommendedLessons = lessons
+      .filter((l) => progress.lessonProgress[l.id]?.status !== "completed")
+      .sort((a, b) => {
+        const aEnr = progress.enrollments[a.course_id] ? 0 : 1;
+        const bEnr = progress.enrollments[b.course_id] ? 0 : 1;
+        return aEnr - bEnr;
+      })
+      .slice(0, 4);
+
+    const continueLesson =
+      inProgressLessons[0] ??
+      (recommendedLessons[0]
+        ? {
+            lesson_slug: recommendedLessons[0].slug,
+            lesson_title: recommendedLessons[0].title,
+            course_slug: recommendedLessons[0].course_slug,
+            course_title: recommendedLessons[0].course_title,
+            section_title: recommendedLessons[0].section_title,
+            language: recommendedLessons[0].language,
+          }
+        : null);
+
+    const achievements = getAchievementsWithStatus(progress);
+    const series = buildActivitySeries(progress);
+    const weakTopics = aggregateWeakTopics(progress, 6);
+
+    return {
+      completedLessons,
+      totalLessons,
+      solvedExercises,
+      accuracyRate,
+      enrolledCourses,
+      inProgressLessons,
+      recommendedLessons,
+      continueLesson,
+      achievements,
+      series,
+      weakTopics,
+    };
+  }, [courses, lessons, progress]);
+
+  const handleExportBackup = () => {
+    const blob = new Blob([JSON.stringify(progress, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `codelab-progress-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast({
+      title: "Đã xuất tệp sao lưu tiến độ!",
+      description: "Bạn có thể dùng file JSON này để khôi phục trên máy khác.",
+      variant: "success",
+    });
+  };
+
+  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseProgressBackupJson(text);
+      if (!parsed) {
+        toast({
+          title: "File sao lưu không hợp lệ",
+          description: "Vui lòng chọn đúng tệp JSON được xuất từ CODELAB.",
+          variant: "error",
+        });
+        return;
+      }
+      importProgressBackup(parsed);
+      toast({
+        title: "Đã khôi phục toàn bộ tiến độ học tập!",
+        description: "XP, bài học, điểm Quiz, bài nộp và lịch sử AI đã được cập nhật.",
+        variant: "success",
+      });
+    } catch {
+      toast({ title: "Không thể đọc tệp JSON sao lưu", variant: "error" });
+    }
+  };
+
+  if (!hydrated || loading) {
     return (
       <AppShell>
-        <LoadingState message="Đang đồng bộ số liệu học tập thực tế của bạn..." />
+        <LoadingState message="Đang tải bảng điều khiển học tập của bạn..." />
       </AppShell>
     );
   }
 
-  if (error || !data) {
+  if (error) {
     return (
       <AppShell>
-        <ErrorState message={error || "Không có dữ liệu Dashboard."} onRetry={loadDashboard} />
+        <ErrorState message={error} onRetry={loadCatalog} />
       </AppShell>
     );
   }
 
-  const levelInfo = computeLevelInfo(data.profile.xp);
+  const levelInfo = computeLevelInfo(progress.xp);
   const chartData =
     chartRange === "daily"
-      ? data.activity_daily
+      ? computed.series.activity_daily
       : chartRange === "weekly"
-      ? data.activity_weekly
-      : data.activity_monthly;
-  const unlockedCount = data.achievements.filter((a) => a.unlocked).length;
+      ? computed.series.activity_weekly
+      : computed.series.activity_monthly;
+  const unlockedCount = computed.achievements.filter((a) => a.unlocked).length;
 
   return (
     <AppShell>
@@ -120,7 +278,7 @@ export default function DashboardPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <Badge className="border-amber-500/30 bg-amber-500/15 text-amber-600 dark:text-amber-400">
                   <Flame className="h-3.5 w-3.5 fill-current" />
-                  Chuỗi {data.streak.current_streak} ngày liên tiếp
+                  Chuỗi {progress.streak.current_streak} ngày liên tiếp
                 </Badge>
                 <Badge className="border-blue-500/30 bg-blue-500/15 text-blue-600 dark:text-blue-400">
                   <Zap className="h-3.5 w-3.5" />
@@ -128,19 +286,19 @@ export default function DashboardPage() {
                 </Badge>
               </div>
               <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
-                Xin chào, {data.profile.full_name}!
+                Không gian học tập CODELAB của bạn
               </h1>
               <p className="text-sm text-slate-600 dark:text-slate-300 max-w-2xl">
-                {data.continue_lesson
-                  ? `Bài học tiếp theo dành cho bạn: "${data.continue_lesson.lesson_title}" (${data.continue_lesson.course_title}).`
+                {computed.continueLesson
+                  ? `Bài học tiếp theo dành cho bạn: "${computed.continueLesson.lesson_title}" (${computed.continueLesson.course_title}).`
                   : "Hãy chọn một khóa học để bắt đầu hành trình chinh phục lập trình!"}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 shrink-0">
-              {data.continue_lesson ? (
+              {computed.continueLesson ? (
                 <Link
-                  href={`/courses/${data.continue_lesson.course_slug}/lessons/${data.continue_lesson.lesson_slug}`}
+                  href={`/courses/${computed.continueLesson.course_slug}/lessons/${computed.continueLesson.lesson_slug}`}
                 >
                   <Button size="lg" variant="primary">
                     <Play className="h-4 w-4 fill-current" /> Tiếp tục học
@@ -173,49 +331,49 @@ export default function DashboardPage() {
                 Tiến độ lên Cấp {levelInfo.level + 1}
               </span>
               <span className="font-mono text-blue-600 dark:text-blue-400">
-                {data.profile.xp.toLocaleString("vi-VN")} / {levelInfo.nextLevelXp.toLocaleString("vi-VN")} XP ({levelInfo.progressPercent}%)
+                {progress.xp.toLocaleString("vi-VN")} / {levelInfo.nextLevelXp.toLocaleString("vi-VN")} XP ({levelInfo.progressPercent}%)
               </span>
             </div>
             <ProgressBar value={levelInfo.progressPercent} />
           </div>
         </div>
 
-        {/* 6 Real Account KPI Cards */}
+        {/* 6 Real Local Progress KPI Cards */}
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
           {[
             {
               label: "Bài học hoàn thành",
-              value: `${data.stats.completed_lessons}/${data.stats.total_lessons}`,
+              value: `${computed.completedLessons}/${computed.totalLessons}`,
               icon: BookOpen,
               color: "text-blue-500 bg-blue-500/10",
             },
             {
               label: "Bài tập đã giải",
-              value: String(data.stats.solved_exercises),
+              value: String(computed.solvedExercises),
               icon: Terminal,
               color: "text-emerald-500 bg-emerald-500/10",
             },
             {
               label: "Tỷ lệ giải đúng",
-              value: `${data.stats.accuracy_rate}%`,
+              value: `${computed.accuracyRate}%`,
               icon: Target,
               color: "text-indigo-500 bg-indigo-500/10",
             },
             {
               label: "Thời gian học tập",
-              value: formatMinutes(data.stats.total_study_minutes),
+              value: formatMinutes(progress.totalStudyMinutes),
               icon: Clock,
               color: "text-cyan-500 bg-cyan-500/10",
             },
             {
               label: "Learning Streak",
-              value: `${data.streak.current_streak} ngày`,
+              value: `${progress.streak.current_streak} ngày`,
               icon: Flame,
               color: "text-orange-500 bg-orange-500/10",
             },
             {
               label: "Huy hiệu đạt được",
-              value: `${unlockedCount}/${data.achievements.length}`,
+              value: `${unlockedCount}/${computed.achievements.length}`,
               icon: Trophy,
               color: "text-amber-500 bg-amber-500/10",
             },
@@ -237,7 +395,6 @@ export default function DashboardPage() {
 
         {/* Chart + Enrolled Courses */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-          {/* Activity Chart */}
           <Card className="xl:col-span-7 p-5">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
               <div>
@@ -245,7 +402,7 @@ export default function DashboardPage() {
                   Thống kê hoạt động học tập
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Theo dõi XP kiếm được và thời lượng học thực tế của tài khoản
+                  Theo dõi XP kiếm được và thời lượng học lưu trực tiếp trên trình duyệt
                 </p>
               </div>
               <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 p-1">
@@ -256,6 +413,7 @@ export default function DashboardPage() {
                 ].map((tab) => (
                   <button
                     key={tab.key}
+                    type="button"
                     onClick={() => setChartRange(tab.key as "daily" | "weekly" | "monthly")}
                     className={`rounded-lg px-3 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                       chartRange === tab.key
@@ -315,7 +473,6 @@ export default function DashboardPage() {
             </div>
           </Card>
 
-          {/* Enrolled Courses */}
           <Card className="xl:col-span-5 p-5 flex flex-col">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-base font-bold text-slate-900 dark:text-white">
@@ -326,10 +483,10 @@ export default function DashboardPage() {
               </Link>
             </div>
 
-            {data.enrolled_courses.length === 0 ? (
+            {computed.enrolledCourses.length === 0 ? (
               <EmptyState
-                title="Bạn chưa tham gia khóa học nào"
-                description="Khám phá lộ trình C++, HTML, CSS hoặc JavaScript và bắt đầu bài học đầu tiên."
+                title="Bạn chưa bắt đầu khóa học nào"
+                description="Khám phá lộ trình C++, HTML, CSS hoặc JavaScript và bắt đầu bài học đầu tiên ngay lập tức."
                 action={
                   <Link href="/courses">
                     <Button size="sm">Khám phá khóa học</Button>
@@ -338,7 +495,7 @@ export default function DashboardPage() {
               />
             ) : (
               <div className="space-y-3.5 flex-1">
-                {data.enrolled_courses.map((course) => (
+                {computed.enrolledCourses.map((course) => (
                   <Link
                     key={course.id}
                     href={`/courses/${course.slug}`}
@@ -372,14 +529,14 @@ export default function DashboardPage() {
             <h2 className="text-base font-bold text-slate-900 dark:text-white mb-4">
               Bài học đang học dở
             </h2>
-            {data.in_progress_lessons.length === 0 ? (
+            {computed.inProgressLessons.length === 0 ? (
               <EmptyState
                 title="Không có bài học nào bị bỏ dở"
                 description="Tuyệt vời! Bạn có thể chọn bài học mới ở danh sách đề xuất bên cạnh."
               />
             ) : (
               <div className="space-y-2.5">
-                {data.in_progress_lessons.map((item) => (
+                {computed.inProgressLessons.map((item) => (
                   <Link
                     key={item.lesson_id}
                     href={`/courses/${item.course_slug}/lessons/${item.lesson_slug}`}
@@ -412,17 +569,17 @@ export default function DashboardPage() {
                 Bài học được đề xuất tiếp theo
               </h2>
             </div>
-            {data.recommended_lessons.length === 0 ? (
+            {computed.recommendedLessons.length === 0 ? (
               <EmptyState
                 title="Bạn đã hoàn thành toàn bộ bài học!"
                 description="Hãy chuyển sang khu vực Coding Challenges để rèn luyện giải thuật nâng cao."
               />
             ) : (
               <div className="space-y-2.5">
-                {data.recommended_lessons.map((rec) => (
+                {computed.recommendedLessons.map((rec) => (
                   <Link
-                    key={rec.lesson_id}
-                    href={`/courses/${rec.course_slug}/lessons/${rec.lesson_slug}`}
+                    key={rec.id}
+                    href={`/courses/${rec.course_slug}/lessons/${rec.slug}`}
                     className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 hover:border-blue-500/40 transition-colors"
                   >
                     <div className="min-w-0">
@@ -435,7 +592,7 @@ export default function DashboardPage() {
                         </span>
                       </div>
                       <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                        {rec.lesson_title}
+                        {rec.title}
                       </p>
                     </div>
                     <ArrowRight className="h-4 w-4 text-slate-400 shrink-0" />
@@ -446,19 +603,19 @@ export default function DashboardPage() {
           </Card>
         </div>
 
-        {/* Achievements + Weak Topics + System Status */}
+        {/* Achievements + Weak Topics + Local Storage Backup & System Status */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <Card className="lg:col-span-8 p-5">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Award className="h-4 w-4 text-amber-500" /> Thành tích & Huy hiệu
+                <Award className="h-4 w-4 text-amber-500" /> Thành tích &amp; Huy hiệu
               </h2>
               <span className="text-xs font-semibold text-slate-500">
-                Đã mở khóa {unlockedCount}/{data.achievements.length}
+                Đã mở khóa {unlockedCount}/{computed.achievements.length}
               </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {data.achievements.map((ach) => (
+              {computed.achievements.map((ach) => (
                 <div
                   key={ach.id}
                   className={`flex items-start gap-3 rounded-xl border p-3.5 transition-all ${
@@ -500,13 +657,17 @@ export default function DashboardPage() {
               <h2 className="text-base font-bold text-slate-900 dark:text-white mb-3">
                 Chủ đề cần củng cố (từ Quiz)
               </h2>
-              {data.weak_topics.length === 0 ? (
+              {computed.weakTopics.length === 0 ? (
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  Chưa phát hiện lỗ hổng kiến thức. Hãy làm thêm các bài <Link href="/quizzes" className="text-blue-500 font-semibold hover:underline">Kiểm tra Quiz</Link> để hệ thống phân tích tự động!
+                  Chưa phát hiện lỗ hổng kiến thức. Hãy làm thêm các bài{" "}
+                  <Link href="/quizzes" className="text-blue-500 font-semibold hover:underline">
+                    Kiểm tra Quiz
+                  </Link>{" "}
+                  để hệ thống phân tích tự động!
                 </p>
               ) : (
                 <div className="space-y-2">
-                  {data.weak_topics.map((wt) => (
+                  {computed.weakTopics.map((wt) => (
                     <div
                       key={wt.topic}
                       className="flex items-center justify-between rounded-xl border border-rose-500/20 bg-rose-500/5 px-3 py-2 text-xs"
@@ -519,32 +680,52 @@ export default function DashboardPage() {
               )}
             </Card>
 
+            <Card className="p-5 space-y-3">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Database className="h-4 w-4 text-emerald-500" /> Lưu trữ cục bộ &amp; Sao lưu
+              </h2>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Dữ liệu học tập lưu trực tiếp trong <code className="font-mono">localStorage</code> trên trình duyệt này. Bạn có thể xuất/khôi phục file <code className="font-mono">.json</code> bất cứ lúc nào:
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <Button type="button" size="sm" variant="secondary" onClick={handleExportBackup}>
+                  <Download className="h-3.5 w-3.5" /> Xuất JSON
+                </Button>
+                <label className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-500/50 cursor-pointer">
+                  <Upload className="h-3.5 w-3.5 text-blue-500" /> Khôi phục
+                  <input
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={handleImportBackup}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            </Card>
+
             <Card className="p-5">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white mb-3 flex items-center gap-2">
-                <AlertCircle className="h-4 w-4 text-blue-500" /> Trạng thái tích hợp hệ thống
+                <AlertCircle className="h-4 w-4 text-blue-500" /> Trạng thái tích hợp
               </h2>
               <div className="space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Cơ sở dữ liệu</span>
+                  <span className="text-slate-500">Lưu trữ tiến độ</span>
                   <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                    {data.system_status.database_mode === "supabase" ? "Supabase Postgres" : "Local SQLite (Đang chạy)"}
+                    Trình duyệt (localStorage)
                   </Badge>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">Trình chạy C++17</span>
                   <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                    {data.system_status.judge0_configured ? "Judge0 Sandbox" : "Clang WASM (Trình duyệt)"}
+                    {systemStatus?.judge0_configured ? "Judge0 Sandbox" : "Clang WASM (Trình duyệt)"}
                   </Badge>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">AI Coding Tutor</span>
                   <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                    {data.system_status.ai_tutor_configured ? "Google Gemini API" : "Offline thông minh (Sẵn sàng)"}
+                    {systemStatus?.ai_tutor_configured ? "Google Gemini API" : "Offline thông minh (Sẵn sàng)"}
                   </Badge>
                 </div>
-                <p className="pt-2 text-[11px] text-slate-500 leading-relaxed border-t border-slate-200 dark:border-slate-800">
-                  Xem tệp <code className="font-mono">.env.example</code> và <code className="font-mono">README.md</code> để gắn khóa Judge0, Gemini AI và Supabase PostgreSQL cho môi trường production.
-                </p>
               </div>
             </Card>
           </div>

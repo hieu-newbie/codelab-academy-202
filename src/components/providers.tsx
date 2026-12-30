@@ -1,27 +1,107 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Award, CheckCircle2, Info, X, XCircle } from "lucide-react";
 import { AiModeProvider } from "@/components/ai/AiModeProvider";
 import { PwaInstallProvider } from "@/components/pwa/PwaInstallProvider";
-import type { ThemeMode, UserProfile } from "@/types/codelab";
+import {
+  completeLessonState,
+  createEmptyProgressState,
+  deleteAiConversationState,
+  enrollCourseState,
+  markLessonCheckpointState,
+  readLocalProgress,
+  recordExerciseSubmissionState,
+  recordLessonHeartbeatState,
+  recordQuizAttemptState,
+  saveAiConversationTurnState,
+  saveExerciseCodeState,
+  saveLessonCodeState,
+  toggleExerciseBookmarkState,
+  toggleLessonBookmarkState,
+  writeLocalProgress,
+  type LessonMetaInput,
+  type LocalProgressState,
+  type UnlockedAchievementNotice,
+} from "@/lib/local-storage";
+import type {
+  AiMessageRecord,
+  QuizAttemptRecord,
+  SubmissionRecord,
+  SubmissionStatus,
+  SystemStatus,
+  TestCaseResult,
+  ThemeMode,
+} from "@/types/codelab";
 
-interface SystemStatus {
-  database_mode: "supabase" | "sqlite_local";
-  judge0_configured: boolean;
-  ai_tutor_configured: boolean;
-  ai_default_mode?: "gemini" | "offline";
-  ai_offline_ready?: boolean;
-  ai_provider: string | null;
+interface LocalProgressContextValue {
+  progress: LocalProgressState;
+  hydrated: boolean;
+  enrollCourse: (courseId: string, courseSlug: string, lastLessonSlug?: string | null) => void;
+  saveLessonCode: (meta: LessonMetaInput, code: string) => void;
+  recordLessonHeartbeat: (meta: LessonMetaInput, secondsDelta: number) => void;
+  markLessonCheckpoint: (meta: LessonMetaInput) => void;
+  completeLesson: (meta: LessonMetaInput) => {
+    xpGranted: number;
+    newlyUnlocked: UnlockedAchievementNotice[];
+  };
+  toggleLessonBookmark: (lessonId: string) => boolean;
+  toggleExerciseBookmark: (exerciseId: string) => boolean;
+  saveExerciseCode: (exerciseSlug: string, code: string) => void;
+  recordExerciseSubmission: (params: {
+    exerciseId: string;
+    exerciseSlug: string;
+    exerciseCode: string;
+    exerciseTitle: string;
+    xpReward: number;
+    language: string;
+    sourceCode: string;
+    status: SubmissionStatus;
+    passedTests: number;
+    totalTests: number;
+    executionTimeMs: number | null;
+    memoryUsedKb: number | null;
+    compilerOutput: string | null;
+    stderr: string | null;
+    stdout: string | null;
+    testResults: TestCaseResult[];
+  }) => {
+    submission: SubmissionRecord;
+    xpAwarded: number;
+    newlyUnlocked: UnlockedAchievementNotice[];
+  };
+  recordQuizAttempt: (params: {
+    quizId: string;
+    quizSlug: string;
+    quizTitle: string;
+    xpReward: number;
+    score: number;
+    maxScore: number;
+    percentage: number;
+    passed: boolean;
+    weakTopics: string[];
+    bugsFoundCount: number;
+    durationSeconds: number;
+  }) => {
+    attempt: QuizAttemptRecord;
+    xpAwarded: number;
+    newlyUnlocked: UnlockedAchievementNotice[];
+  };
+  saveAiTurn: (params: {
+    conversationId: string | null;
+    titleHint: string;
+    courseId?: string | null;
+    lessonId?: string | null;
+    exerciseId?: string | null;
+    userMessage: AiMessageRecord;
+    assistantMessage: AiMessageRecord;
+  }) => string;
+  deleteAiConversation: (conversationId: string) => void;
+  importProgressBackup: (nextState: LocalProgressState) => void;
 }
 
-interface AuthContextValue {
-  user: UserProfile | null;
+interface SystemStatusContextValue {
   systemStatus: SystemStatus | null;
-  loading: boolean;
-  refreshUser: () => Promise<void>;
-  setUser: React.Dispatch<React.SetStateAction<UserProfile | null>>;
-  logout: () => Promise<void>;
 }
 
 interface ThemeContextValue {
@@ -41,16 +121,25 @@ interface ToastContextValue {
   toast: (item: Omit<ToastItem, "id">) => void;
 }
 
-const AuthContext = createContext<AuthContextValue | null>(null);
+const LocalProgressContext = createContext<LocalProgressContextValue | null>(null);
+const SystemStatusContext = createContext<SystemStatusContextValue | null>(null);
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 const ToastContext = createContext<ToastContextValue | null>(null);
 
 export function AppProviders({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<UserProfile | null>(null);
+  // Always initialize with empty deterministic state for SSR to guarantee 0 Hydration Mismatch
+  const [progress, setProgress] = useState<LocalProgressState>(() => createEmptyProgressState());
+  const progressRef = useRef<LocalProgressState>(progress);
+  const [hydrated, setHydrated] = useState(false);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
-  const [loading, setLoading] = useState(true);
   const [theme, setThemeState] = useState<ThemeMode>("dark");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const commitProgress = useCallback((next: LocalProgressState) => {
+    progressRef.current = next;
+    setProgress(next);
+    writeLocalProgress(next);
+  }, []);
 
   const applyThemeDom = useCallback((mode: ThemeMode) => {
     const root = document.documentElement;
@@ -66,83 +155,170 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  // Hydrate theme + local progress strictly on the client after mount (zero SSR hydration mismatch)
   useEffect(() => {
-    let initial: ThemeMode = "dark";
+    let initialTheme: ThemeMode = "dark";
     try {
       const saved = localStorage.getItem("codelab-theme");
-      if (saved === "light" || saved === "dark") initial = saved;
+      if (saved === "light" || saved === "dark") initialTheme = saved;
     } catch {
       // ignore
     }
-    applyThemeDom(initial);
-    const id = requestAnimationFrame(() => setThemeState(initial));
+    applyThemeDom(initialTheme);
+
+    const loaded = readLocalProgress();
+    progressRef.current = loaded;
+
+    const id = requestAnimationFrame(() => {
+      setThemeState(initialTheme);
+      setProgress(loaded);
+      setHydrated(true);
+    });
     return () => cancelAnimationFrame(id);
   }, [applyThemeDom]);
+
+  // Fetch public integration capabilities (Judge0 / Gemini AI) without any auth/session
+  useEffect(() => {
+    let active = true;
+    fetch("/api/system/status", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data) setSystemStatus(data as SystemStatus);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const setTheme = useCallback(
     (next: ThemeMode) => {
       setThemeState(next);
       applyThemeDom(next);
-      if (user) {
-        fetch("/api/profile", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ theme: next }),
-        }).catch(() => {});
-      }
     },
-    [applyThemeDom, user]
+    [applyThemeDom]
   );
 
   const toggleTheme = useCallback(() => {
     setTheme(theme === "dark" ? "light" : "dark");
   }, [theme, setTheme]);
 
-  const refreshUser = useCallback(async () => {
-    try {
-      const res = await fetch("/api/auth/me", { cache: "no-store" });
-      const data = await res.json();
-      setUser(data.user ?? null);
-      setSystemStatus(data.system ?? null);
-      if (data.user?.theme === "light" || data.user?.theme === "dark") {
-        setThemeState(data.user.theme);
-        applyThemeDom(data.user.theme);
-      }
-    } catch {
-      setUser(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [applyThemeDom]);
+  const enrollCourse = useCallback(
+    (courseId: string, courseSlug: string, lastLessonSlug?: string | null) => {
+      const next = enrollCourseState(progressRef.current, courseId, courseSlug, lastLessonSlug ?? null);
+      commitProgress(next);
+    },
+    [commitProgress]
+  );
 
-  useEffect(() => {
-    let active = true;
-    fetch("/api/auth/me", { cache: "no-store" })
-      .then((res) => res.json())
-      .then((data) => {
-        if (!active) return;
-        setUser(data.user ?? null);
-        setSystemStatus(data.system ?? null);
-        if (data.user?.theme === "light" || data.user?.theme === "dark") {
-          setThemeState(data.user.theme);
-          applyThemeDom(data.user.theme);
-        }
-      })
-      .catch(() => {
-        if (active) setUser(null);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [applyThemeDom]);
+  const saveLessonCode = useCallback(
+    (meta: LessonMetaInput, code: string) => {
+      const next = saveLessonCodeState(progressRef.current, meta, code);
+      commitProgress(next);
+    },
+    [commitProgress]
+  );
 
-  const logout = useCallback(async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    setUser(null);
-  }, []);
+  const recordLessonHeartbeat = useCallback(
+    (meta: LessonMetaInput, secondsDelta: number) => {
+      const next = recordLessonHeartbeatState(progressRef.current, meta, secondsDelta);
+      commitProgress(next);
+    },
+    [commitProgress]
+  );
+
+  const markLessonCheckpoint = useCallback(
+    (meta: LessonMetaInput) => {
+      const next = markLessonCheckpointState(progressRef.current, meta);
+      commitProgress(next);
+    },
+    [commitProgress]
+  );
+
+  const completeLesson = useCallback(
+    (meta: LessonMetaInput) => {
+      const result = completeLessonState(progressRef.current, meta);
+      commitProgress(result.nextState);
+      return { xpGranted: result.xpGranted, newlyUnlocked: result.newlyUnlocked };
+    },
+    [commitProgress]
+  );
+
+  const toggleLessonBookmark = useCallback(
+    (lessonId: string) => {
+      const result = toggleLessonBookmarkState(progressRef.current, lessonId);
+      commitProgress(result.nextState);
+      return result.bookmarked;
+    },
+    [commitProgress]
+  );
+
+  const toggleExerciseBookmark = useCallback(
+    (exerciseId: string) => {
+      const result = toggleExerciseBookmarkState(progressRef.current, exerciseId);
+      commitProgress(result.nextState);
+      return result.bookmarked;
+    },
+    [commitProgress]
+  );
+
+  const saveExerciseCode = useCallback(
+    (exerciseSlug: string, code: string) => {
+      const next = saveExerciseCodeState(progressRef.current, exerciseSlug, code);
+      commitProgress(next);
+    },
+    [commitProgress]
+  );
+
+  const recordExerciseSubmission = useCallback(
+    (params: Parameters<typeof recordExerciseSubmissionState>[1]) => {
+      const result = recordExerciseSubmissionState(progressRef.current, params);
+      commitProgress(result.nextState);
+      return {
+        submission: result.submission,
+        xpAwarded: result.xpAwarded,
+        newlyUnlocked: result.newlyUnlocked,
+      };
+    },
+    [commitProgress]
+  );
+
+  const recordQuizAttempt = useCallback(
+    (params: Parameters<typeof recordQuizAttemptState>[1]) => {
+      const result = recordQuizAttemptState(progressRef.current, params);
+      commitProgress(result.nextState);
+      return {
+        attempt: result.attempt,
+        xpAwarded: result.xpAwarded,
+        newlyUnlocked: result.newlyUnlocked,
+      };
+    },
+    [commitProgress]
+  );
+
+  const saveAiTurn = useCallback(
+    (params: Parameters<typeof saveAiConversationTurnState>[1]) => {
+      const result = saveAiConversationTurnState(progressRef.current, params);
+      commitProgress(result.nextState);
+      return result.conversationId;
+    },
+    [commitProgress]
+  );
+
+  const deleteAiConversation = useCallback(
+    (conversationId: string) => {
+      const next = deleteAiConversationState(progressRef.current, conversationId);
+      commitProgress(next);
+    },
+    [commitProgress]
+  );
+
+  const importProgressBackup = useCallback(
+    (nextState: LocalProgressState) => {
+      commitProgress(nextState);
+    },
+    [commitProgress]
+  );
 
   const toast = useCallback((item: Omit<ToastItem, "id">) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -157,55 +333,82 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, systemStatus, loading, refreshUser, setUser, logout }}>
-      <AiModeProvider>
-        <ThemeContext.Provider value={{ theme, setTheme, toggleTheme }}>
-          <ToastContext.Provider value={{ toast }}>
-            <PwaInstallProvider>{children}</PwaInstallProvider>
-          {/* Global Toast Portal */}
-          <div
-            aria-live="polite"
-            className="fixed bottom-4 right-4 z-[100] flex max-w-sm flex-col gap-2.5 pointer-events-none"
-          >
-            {toasts.map((t) => (
+    <SystemStatusContext.Provider value={{ systemStatus }}>
+      <LocalProgressContext.Provider
+        value={{
+          progress,
+          hydrated,
+          enrollCourse,
+          saveLessonCode,
+          recordLessonHeartbeat,
+          markLessonCheckpoint,
+          completeLesson,
+          toggleLessonBookmark,
+          toggleExerciseBookmark,
+          saveExerciseCode,
+          recordExerciseSubmission,
+          recordQuizAttempt,
+          saveAiTurn,
+          deleteAiConversation,
+          importProgressBackup,
+        }}
+      >
+        <AiModeProvider>
+          <ThemeContext.Provider value={{ theme, setTheme, toggleTheme }}>
+            <ToastContext.Provider value={{ toast }}>
+              <PwaInstallProvider>{children}</PwaInstallProvider>
+              {/* Global Toast Portal */}
               <div
-                key={t.id}
-                className="pointer-events-auto animate-fade-in flex items-start gap-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-4 shadow-xl shadow-slate-950/15"
+                aria-live="polite"
+                className="fixed bottom-4 right-4 z-[100] flex max-w-sm flex-col gap-2.5 pointer-events-none"
               >
-                <div className="mt-0.5 shrink-0">
-                  {t.variant === "success" && <CheckCircle2 className="h-5 w-5 text-emerald-500" />}
-                  {t.variant === "error" && <XCircle className="h-5 w-5 text-rose-500" />}
-                  {t.variant === "achievement" && <Award className="h-5 w-5 text-amber-500" />}
-                  {(!t.variant || t.variant === "info") && <Info className="h-5 w-5 text-blue-500" />}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.title}</p>
-                  {t.description && (
-                    <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                      {t.description}
-                    </p>
-                  )}
-                </div>
-                <button
-                  onClick={() => dismissToast(t.id)}
-                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                  aria-label="Đóng thông báo"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+                {toasts.map((t) => (
+                  <div
+                    key={t.id}
+                    className="pointer-events-auto animate-fade-in flex items-start gap-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-4 shadow-xl shadow-slate-950/15"
+                  >
+                    <div className="mt-0.5 shrink-0">
+                      {t.variant === "success" && <CheckCircle2 className="h-5 w-5 text-emerald-500" />}
+                      {t.variant === "error" && <XCircle className="h-5 w-5 text-rose-500" />}
+                      {t.variant === "achievement" && <Award className="h-5 w-5 text-amber-500" />}
+                      {(!t.variant || t.variant === "info") && <Info className="h-5 w-5 text-blue-500" />}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.title}</p>
+                      {t.description && (
+                        <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                          {t.description}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => dismissToast(t.id)}
+                      className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      aria-label="Đóng thông báo"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </ToastContext.Provider>
-      </ThemeContext.Provider>
-      </AiModeProvider>
-    </AuthContext.Provider>
+            </ToastContext.Provider>
+          </ThemeContext.Provider>
+        </AiModeProvider>
+      </LocalProgressContext.Provider>
+    </SystemStatusContext.Provider>
   );
 }
 
-export function useAuth() {
-  const ctx = useContext(AuthContext);
-  if (!ctx) throw new Error("useAuth must be used inside AppProviders");
+export function useLocalProgress() {
+  const ctx = useContext(LocalProgressContext);
+  if (!ctx) throw new Error("useLocalProgress must be used inside AppProviders");
+  return ctx;
+}
+
+export function useSystemStatus() {
+  const ctx = useContext(SystemStatusContext);
+  if (!ctx) throw new Error("useSystemStatus must be used inside AppProviders");
   return ctx;
 }
 

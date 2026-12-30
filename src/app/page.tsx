@@ -12,17 +12,17 @@ import {
   Cpu,
   Flame,
   Globe,
+  HardDrive,
   Layers,
   Moon,
   Palette,
   Play,
-  Shield,
   Sparkles,
   Sun,
   Terminal,
   Trophy,
 } from "lucide-react";
-import { useAuth, useTheme } from "@/components/providers";
+import { useTheme } from "@/components/providers";
 import { PwaInstallButton } from "@/components/pwa/PwaInstallProvider";
 import { Badge, Button, Card } from "@/components/ui/primitives";
 
@@ -77,7 +77,6 @@ console.log(\`XP đã tích lũy: \${earnedXP} XP\`);`,
 } as const;
 
 export default function LandingPage() {
-  const { user } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<keyof typeof SAMPLE_TABS>("cpp");
   const sample = SAMPLE_TABS[activeTab];
@@ -86,16 +85,16 @@ export default function LandingPage() {
     <div className="min-h-screen bg-[#f8fafc] dark:bg-[#090e1a] text-slate-900 dark:text-slate-100">
       {/* Top Bar */}
       <header className="sticky top-0 z-40 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/85 dark:bg-[#090e1a]/85 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6">
-          <Link href="/" className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/25">
-              <Code2 className="h-5 w-5" />
+        <div className="mx-auto flex h-15 sm:h-16 max-w-7xl items-center justify-between gap-2 px-3 sm:px-6">
+          <Link href="/" className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/25">
+              <Code2 className="h-4.5 w-4.5 sm:h-5 sm:w-5" />
             </div>
-            <div className="leading-tight">
-              <span className="text-lg font-extrabold tracking-tight">
+            <div className="leading-tight min-w-0">
+              <span className="text-base sm:text-lg font-extrabold tracking-tight">
                 CODE<span className="text-blue-600 dark:text-blue-400">LAB</span>
               </span>
-              <span className="block text-[10px] font-semibold uppercase tracking-widest text-slate-500">
+              <span className="hidden sm:block text-[10px] font-semibold uppercase tracking-widest text-slate-500">
                 Interactive Coding Academy
               </span>
             </div>
@@ -117,36 +116,28 @@ export default function LandingPage() {
             <Link href="/ai-tutor" className="whitespace-nowrap hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
               Gia sư AI
             </Link>
-            <Link href="/leaderboard" className="whitespace-nowrap hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
-              Bảng xếp hạng
+            <Link href="/dashboard" className="whitespace-nowrap hover:text-blue-600 dark:hover:text-blue-400 transition-colors">
+              Tiến độ học
             </Link>
           </nav>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <PwaInstallButton compact />
             <button
+              type="button"
               onClick={toggleTheme}
               className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               aria-label="Chuyển giao diện Sáng / Tối"
             >
               {theme === "dark" ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
             </button>
-            {user ? (
-              <Link href="/dashboard">
-                <Button variant="primary" size="sm">
-                  Vào Dashboard <ArrowRight className="h-4 w-4" />
-                </Button>
-              </Link>
-            ) : (
-              <>
-                <Link href="/login">
-                  <Button variant="ghost" size="sm">Đăng nhập</Button>
-                </Link>
-                <Link href="/register">
-                  <Button variant="primary" size="sm">Bắt đầu học miễn phí</Button>
-                </Link>
-              </>
-            )}
+            <Link href="/courses">
+              <Button variant="primary" size="sm">
+                <span className="hidden sm:inline">Bắt đầu học ngay</span>
+                <span className="sm:hidden">Học ngay</span>
+                <ArrowRight className="h-4 w-4" />
+              </Button>
+            </Link>
           </div>
         </div>
       </header>
@@ -166,9 +157,9 @@ export default function LandingPage() {
               CODELAB kết hợp lộ trình bài học 9 bước chuyên sâu (C++, HTML, CSS, JavaScript), trình soạn thảo Monaco Editor, Sandbox tự code tự do không cần bài tập, biên dịch C++17 (<code className="font-mono text-sm">&lt;bits/stdc++.h&gt;</code>) bằng Clang WebAssembly và Gia sư Lập trình AI đồng hành 24/7.
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              <Link href={user ? "/dashboard" : "/register"}>
+              <Link href="/courses">
                 <Button size="lg" variant="primary">
-                  {user ? "Tiếp tục học ngay" : "Tạo tài khoản miễn phí"}
+                  Bắt đầu học ngay
                   <ArrowRight className="h-4 w-4" />
                 </Button>
               </Link>
@@ -177,9 +168,9 @@ export default function LandingPage() {
                   <Terminal className="h-4 w-4 text-emerald-500" /> Tự code ngay (Sandbox)
                 </Button>
               </Link>
-              <Link href="/courses">
+              <Link href="/dashboard">
                 <Button size="lg" variant="outline">
-                  <BookOpen className="h-4 w-4" /> Khám phá 4 lộ trình học
+                  <BookOpen className="h-4 w-4" /> Xem bảng tiến độ
                 </Button>
               </Link>
             </div>
@@ -202,7 +193,7 @@ export default function LandingPage() {
           {/* Interactive IDE Preview Card */}
           <div className="lg:col-span-6">
             <div className="overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-[#0d1322] shadow-2xl shadow-blue-950/25">
-              <div className="flex items-center justify-between border-b border-slate-800 bg-[#11192e] px-4 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#11192e] px-3 sm:px-4 py-2.5">
                 <div className="flex items-center gap-2">
                   <span className="h-3 w-3 rounded-full bg-rose-500/80" />
                   <span className="h-3 w-3 rounded-full bg-amber-400/80" />
@@ -326,7 +317,7 @@ export default function LandingPage() {
               Mọi công cụ cần thiết trong một không gian học tập duy nhất
             </h2>
             <p className="mt-2 text-sm sm:text-base text-slate-600 dark:text-slate-400">
-              Được kiến trúc cho triển khai thực tế: lưu tiến độ theo từng tài khoản, chấm bài sandbox an toàn và xác nhận XP hoàn toàn phía máy chủ.
+              Vào học ngay không cần đăng nhập: tiến độ học, XP, điểm Quiz và mã nguồn được tự động đồng bộ & lưu trữ an toàn trên trình duyệt của bạn.
             </p>
           </div>
           <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
@@ -353,13 +344,13 @@ export default function LandingPage() {
               },
               {
                 icon: Trophy,
-                title: "Gamification chống gian lận",
-                desc: "XP, cấp độ, chuỗi Streak, bảng xếp hạng và huy hiệu (First Code, Bug Hunter, Problem Solver, Consistency, Master) do backend xác thực.",
+                title: "XP, Cấp độ, Streak & Huy hiệu cá nhân",
+                desc: "Tự động ghi nhận XP, cấp độ, chuỗi ngày học liên tiếp và 8 huy hiệu thành tích (First Code, Bug Hunter, Problem Solver, Consistency, Master).",
               },
               {
-                icon: Shield,
-                title: "Quản trị CMS & Phân quyền chặt chẽ",
-                desc: "Admin Dashboard riêng biệt cho phép biên tập bài học, quản lý bài tập/test case, câu hỏi quiz và xử lý báo lỗi mà không cần sửa code.",
+                icon: HardDrive,
+                title: "Học mở hoàn toàn — Lưu cục bộ tức thì",
+                desc: "Vào học & viết code ngay không cần đăng nhập. Toàn bộ tiến độ, mã nguồn, kết quả Quiz lưu an toàn trong trình duyệt kèm xuất/nhập file sao lưu JSON.",
               },
             ].map((feat) => {
               const Icon = feat.icon;

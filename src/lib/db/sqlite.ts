@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SEED_ACHIEVEMENTS, SEED_COURSES } from "@/lib/seed/courses-meta";
@@ -7,27 +9,63 @@ import { CPP_LESSONS_PART2 } from "@/lib/seed/cpp-lessons-part2";
 import { WEB_LESSONS } from "@/lib/seed/web-lessons";
 import { SEED_EXERCISES } from "@/lib/seed/exercises-seed";
 import { SEED_QUIZZES } from "@/lib/seed/quizzes-seed";
-import { seedDemoData } from "@/lib/db/demo-seed";
 
 const globalForDb = globalThis as unknown as {
   __codelabDb?: DatabaseSync;
   __codelabDbInitialized?: boolean;
 };
 
-function getDbFilePath(): string {
-  const custom = process.env.CODELAB_SQLITE_PATH;
+function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.NETLIFY ||
+      process.env.VERCEL_ENV
+  );
+}
+
+export function resolveDbFilePath(): string {
+  const custom = process.env.CODELAB_SQLITE_PATH?.trim();
   if (custom) return custom;
-  const dir = path.join(process.cwd(), "data");
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+
+  if (isServerlessRuntime()) {
+    return path.join(os.tmpdir(), "codelab.db");
   }
-  return path.join(dir, "codelab.db");
+
+  try {
+    const dir = path.join(process.cwd(), "data");
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.accessSync(dir, fs.constants.W_OK);
+    return path.join(dir, "codelab.db");
+  } catch {
+    return path.join(os.tmpdir(), "codelab.db");
+  }
 }
 
 function createSchema(db: DatabaseSync): void {
+  try {
+    db.exec("PRAGMA foreign_keys = ON;");
+  } catch {
+    // ignore
+  }
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+  } catch {
+    // ignore
+  }
+  try {
+    db.exec("PRAGMA journal_mode = WAL;");
+  } catch {
+    // Some serverless / in-memory filesystems do not support WAL mode
+  }
+
   db.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS app_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -297,6 +335,7 @@ function createSchema(db: DatabaseSync): void {
       role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
       content TEXT NOT NULL,
       code_context TEXT,
+      image_attachments_json TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -313,168 +352,197 @@ function createSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
   `);
+
+  // Safe idempotent column migration for existing local SQLite databases
+  try {
+    const msgCols = db.prepare("PRAGMA table_info(ai_messages)").all() as Array<{ name: string }>;
+    if (!msgCols.some((c) => c.name === "image_attachments_json")) {
+      db.exec("ALTER TABLE ai_messages ADD COLUMN image_attachments_json TEXT;");
+    }
+  } catch {
+    // ignore if table freshly created
+  }
 }
 
 function seedCurriculum(db: DatabaseSync): void {
   const existingCourses = db.prepare("SELECT COUNT(*) as cnt FROM courses").get() as { cnt: number };
-  if (existingCourses.cnt > 0) {
+  const existingExercises = db.prepare("SELECT COUNT(*) as cnt FROM exercises").get() as { cnt: number };
+  const existingQuizzes = db.prepare("SELECT COUNT(*) as cnt FROM quizzes").get() as { cnt: number };
+  const existingQuizQuestions = db.prepare("SELECT COUNT(*) as cnt FROM quiz_questions").get() as { cnt: number };
+  const existingAchievements = db.prepare("SELECT COUNT(*) as cnt FROM achievements").get() as { cnt: number };
+
+  if (
+    existingCourses.cnt > 0 &&
+    existingExercises.cnt > 0 &&
+    existingQuizzes.cnt > 0 &&
+    existingQuizQuestions.cnt > 0 &&
+    existingAchievements.cnt > 0
+  ) {
     return;
   }
 
   const now = new Date().toISOString();
 
-  const insertCourse = db.prepare(`
-    INSERT OR IGNORE INTO courses
-      (id, slug, title, subtitle, language, description, target_audience, learning_outcomes_json, difficulty, estimated_hours, icon, accent_color, is_published, sort_order, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-  `);
-  const insertSection = db.prepare(`
-    INSERT OR IGNORE INTO course_sections (id, course_id, title, description, sort_order, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
+  if (existingCourses.cnt === 0) {
+    const insertCourse = db.prepare(`
+      INSERT OR IGNORE INTO courses
+        (id, slug, title, subtitle, language, description, target_audience, learning_outcomes_json, difficulty, estimated_hours, icon, accent_color, is_published, sort_order, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+    `);
+    const insertSection = db.prepare(`
+      INSERT OR IGNORE INTO course_sections (id, course_id, title, description, sort_order, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
 
-  for (const c of SEED_COURSES) {
-    insertCourse.run(
-      c.id,
-      c.slug,
-      c.title,
-      c.subtitle,
-      c.language,
-      c.description,
-      c.target_audience,
-      JSON.stringify(c.learning_outcomes),
-      c.difficulty,
-      c.estimated_hours,
-      c.icon,
-      c.accent_color,
-      c.sort_order,
-      now
-    );
-    for (const s of c.sections) {
-      insertSection.run(s.id, c.id, s.title, s.description, s.sort_order, now);
+    for (const c of SEED_COURSES) {
+      insertCourse.run(
+        c.id,
+        c.slug,
+        c.title,
+        c.subtitle,
+        c.language,
+        c.description,
+        c.target_audience,
+        JSON.stringify(c.learning_outcomes),
+        c.difficulty,
+        c.estimated_hours,
+        c.icon,
+        c.accent_color,
+        c.sort_order,
+        now
+      );
+      for (const s of c.sections) {
+        insertSection.run(s.id, c.id, s.title, s.description, s.sort_order, now);
+      }
+    }
+
+    const insertLesson = db.prepare(`
+      INSERT OR IGNORE INTO lessons
+        (id, section_id, course_id, slug, title, summary, estimated_minutes, xp_reward, sort_order, language, content_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const allLessons = [...CPP_LESSONS_PART1, ...CPP_LESSONS_PART2, ...WEB_LESSONS];
+    for (const l of allLessons) {
+      insertLesson.run(
+        l.id,
+        l.section_id,
+        l.course_id,
+        l.slug,
+        l.title,
+        l.summary,
+        l.estimated_minutes,
+        l.xp_reward,
+        l.sort_order,
+        l.language,
+        JSON.stringify(l.content),
+        now,
+        now
+      );
     }
   }
 
-  const insertLesson = db.prepare(`
-    INSERT OR IGNORE INTO lessons
-      (id, section_id, course_id, slug, title, summary, estimated_minutes, xp_reward, sort_order, language, content_json, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const allLessons = [...CPP_LESSONS_PART1, ...CPP_LESSONS_PART2, ...WEB_LESSONS];
-  for (const l of allLessons) {
-    insertLesson.run(
-      l.id,
-      l.section_id,
-      l.course_id,
-      l.slug,
-      l.title,
-      l.summary,
-      l.estimated_minutes,
-      l.xp_reward,
-      l.sort_order,
-      l.language,
-      JSON.stringify(l.content),
-      now,
-      now
-    );
-  }
+  if (existingExercises.cnt === 0) {
+    const insertExercise = db.prepare(`
+      INSERT OR IGNORE INTO exercises
+        (id, code, slug, title, description, category, difficulty, language, input_format, output_format, constraints, sample_input, sample_output, sample_explanation, starter_code, hints_json, solution_code, solution_explanation, time_limit_ms, memory_limit_kb, xp_reward, is_published, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `);
+    const insertTestCase = db.prepare(`
+      INSERT OR IGNORE INTO test_cases (id, exercise_id, input_data, expected_output, is_sample, sort_order)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
 
-  const insertExercise = db.prepare(`
-    INSERT OR IGNORE INTO exercises
-      (id, code, slug, title, description, category, difficulty, language, input_format, output_format, constraints, sample_input, sample_output, sample_explanation, starter_code, hints_json, solution_code, solution_explanation, time_limit_ms, memory_limit_kb, xp_reward, is_published, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `);
-  const insertTestCase = db.prepare(`
-    INSERT OR IGNORE INTO test_cases (id, exercise_id, input_data, expected_output, is_sample, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-
-  for (const ex of SEED_EXERCISES) {
-    insertExercise.run(
-      ex.id,
-      ex.code,
-      ex.slug,
-      ex.title,
-      ex.description,
-      ex.category,
-      ex.difficulty,
-      ex.language,
-      ex.input_format,
-      ex.output_format,
-      ex.constraints,
-      ex.sample_input,
-      ex.sample_output,
-      ex.sample_explanation,
-      ex.starter_code,
-      JSON.stringify(ex.hints),
-      ex.solution_code,
-      ex.solution_explanation,
-      ex.time_limit_ms,
-      ex.memory_limit_kb,
-      ex.xp_reward,
-      now
-    );
-    ex.test_cases.forEach((tc, idx) => {
-      insertTestCase.run(
-        `${ex.id}-tc-${idx + 1}`,
+    for (const ex of SEED_EXERCISES) {
+      insertExercise.run(
         ex.id,
-        tc.input_data,
-        tc.expected_output,
-        tc.is_sample ? 1 : 0,
-        idx + 1
+        ex.code,
+        ex.slug,
+        ex.title,
+        ex.description,
+        ex.category,
+        ex.difficulty,
+        ex.language,
+        ex.input_format,
+        ex.output_format,
+        ex.constraints,
+        ex.sample_input,
+        ex.sample_output,
+        ex.sample_explanation,
+        ex.starter_code,
+        JSON.stringify(ex.hints),
+        ex.solution_code,
+        ex.solution_explanation,
+        ex.time_limit_ms,
+        ex.memory_limit_kb,
+        ex.xp_reward,
+        now
       );
-    });
-  }
-
-  const insertQuiz = db.prepare(`
-    INSERT OR IGNORE INTO quizzes
-      (id, course_id, section_id, slug, title, description, topic, difficulty, time_limit_minutes, pass_score_percent, xp_reward, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  const insertQuestion = db.prepare(`
-    INSERT OR IGNORE INTO quiz_questions
-      (id, quiz_id, question_type, prompt, code_snippet, options_json, correct_answer_json, explanation, topic_tag, points, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  for (const q of SEED_QUIZZES) {
-    insertQuiz.run(
-      q.id,
-      q.course_id,
-      q.section_id,
-      q.slug,
-      q.title,
-      q.description,
-      q.topic,
-      q.difficulty,
-      q.time_limit_minutes,
-      q.pass_score_percent,
-      q.xp_reward,
-      now
-    );
-    for (const qq of q.questions) {
-      insertQuestion.run(
-        qq.id,
-        q.id,
-        qq.question_type,
-        qq.prompt,
-        qq.code_snippet,
-        JSON.stringify(qq.options),
-        JSON.stringify(qq.correct_answer),
-        qq.explanation,
-        qq.topic_tag,
-        qq.points,
-        qq.sort_order
-      );
+      ex.test_cases.forEach((tc, idx) => {
+        insertTestCase.run(
+          `${ex.id}-tc-${idx + 1}`,
+          ex.id,
+          tc.input_data,
+          tc.expected_output,
+          tc.is_sample ? 1 : 0,
+          idx + 1
+        );
+      });
     }
   }
 
-  const insertAch = db.prepare(`
-    INSERT OR IGNORE INTO achievements (id, code, title, description, icon, xp_bonus, condition_type, condition_value)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  for (const a of SEED_ACHIEVEMENTS) {
-    insertAch.run(a.id, a.code, a.title, a.description, a.icon, a.xp_bonus, a.condition_type, a.condition_value);
+  if (existingQuizzes.cnt === 0 || existingQuizQuestions.cnt === 0) {
+    const insertQuiz = db.prepare(`
+      INSERT OR IGNORE INTO quizzes
+        (id, course_id, section_id, slug, title, description, topic, difficulty, time_limit_minutes, pass_score_percent, xp_reward, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertQuestion = db.prepare(`
+      INSERT OR IGNORE INTO quiz_questions
+        (id, quiz_id, question_type, prompt, code_snippet, options_json, correct_answer_json, explanation, topic_tag, points, sort_order)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const q of SEED_QUIZZES) {
+      insertQuiz.run(
+        q.id,
+        q.course_id,
+        q.section_id,
+        q.slug,
+        q.title,
+        q.description,
+        q.topic,
+        q.difficulty,
+        q.time_limit_minutes,
+        q.pass_score_percent,
+        q.xp_reward,
+        now
+      );
+      for (const qq of q.questions) {
+        insertQuestion.run(
+          qq.id,
+          q.id,
+          qq.question_type,
+          qq.prompt,
+          qq.code_snippet,
+          JSON.stringify(qq.options),
+          JSON.stringify(qq.correct_answer),
+          qq.explanation,
+          qq.topic_tag,
+          qq.points,
+          qq.sort_order
+        );
+      }
+    }
+  }
+
+  if (existingAchievements.cnt === 0) {
+    const insertAch = db.prepare(`
+      INSERT OR IGNORE INTO achievements (id, code, title, description, icon, xp_bonus, condition_type, condition_value)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const a of SEED_ACHIEVEMENTS) {
+      insertAch.run(a.id, a.code, a.title, a.description, a.icon, a.xp_bonus, a.condition_type, a.condition_value);
+    }
   }
 }
 
@@ -508,17 +576,46 @@ function ensureSeedTestCaseUpgrades(db: DatabaseSync): void {
   }
 }
 
+export function getDbEpoch(db: DatabaseSync): string {
+  const existing = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'db_epoch'")
+    .get() as { value: string } | undefined;
+  if (existing?.value) return existing.value;
+  const epoch = `ep_${crypto.randomBytes(8).toString("hex")}`;
+  db.prepare("INSERT OR IGNORE INTO app_meta (key, value) VALUES ('db_epoch', ?)").run(epoch);
+  const confirmed = db
+    .prepare("SELECT value FROM app_meta WHERE key = 'db_epoch'")
+    .get() as { value: string } | undefined;
+  return confirmed?.value ?? epoch;
+}
+
 export function getDb(): DatabaseSync {
   if (!globalForDb.__codelabDb) {
-    const dbPath = getDbFilePath();
-    globalForDb.__codelabDb = new DatabaseSync(dbPath);
+    const dbPath = resolveDbFilePath();
+    try {
+      globalForDb.__codelabDb = new DatabaseSync(dbPath);
+    } catch (err) {
+      console.warn(`[codelab/sqlite] Cannot open ${dbPath}, falling back to :memory:`, err);
+      globalForDb.__codelabDb = new DatabaseSync(":memory:");
+    }
   }
   if (!globalForDb.__codelabDbInitialized) {
-    createSchema(globalForDb.__codelabDb);
-    seedCurriculum(globalForDb.__codelabDb);
-    ensureSeedTestCaseUpgrades(globalForDb.__codelabDb);
-    seedDemoData(globalForDb.__codelabDb);
-    globalForDb.__codelabDbInitialized = true;
+    try {
+      createSchema(globalForDb.__codelabDb);
+      seedCurriculum(globalForDb.__codelabDb);
+      ensureSeedTestCaseUpgrades(globalForDb.__codelabDb);
+      getDbEpoch(globalForDb.__codelabDb);
+      globalForDb.__codelabDbInitialized = true;
+    } catch (err) {
+      console.warn("[codelab/sqlite] Initialization on file DB failed, retrying in :memory:", err);
+      const memDb = new DatabaseSync(":memory:");
+      createSchema(memDb);
+      seedCurriculum(memDb);
+      ensureSeedTestCaseUpgrades(memDb);
+      getDbEpoch(memDb);
+      globalForDb.__codelabDb = memDb;
+      globalForDb.__codelabDbInitialized = true;
+    }
   }
   return globalForDb.__codelabDb;
 }
@@ -526,15 +623,10 @@ export function getDb(): DatabaseSync {
 /**
  * Helper for isolated unit/integration tests using an in-memory database.
  */
-export function createTestDb(withDemo = false): DatabaseSync {
+export function createTestDb(): DatabaseSync {
   const db = new DatabaseSync(":memory:");
   createSchema(db);
   seedCurriculum(db);
-  if (withDemo) {
-    const prev = process.env.ENABLE_DEMO_SEED;
-    process.env.ENABLE_DEMO_SEED = "true";
-    seedDemoData(db);
-    process.env.ENABLE_DEMO_SEED = prev;
-  }
+  getDbEpoch(db);
   return db;
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useCallback, useEffect, useRef, useState } from "react";
+import React, { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -19,7 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
-import { useAuth, useToast } from "@/components/providers";
+import { useLocalProgress, useSystemStatus, useToast } from "@/components/providers";
 import {
   CodePlayground,
   vietnameseVerdictLabel,
@@ -39,7 +39,6 @@ import type { ExerciseRecord, SubmissionRecord, TestCaseResult } from "@/types/c
 
 interface ExerciseDetailResponse {
   exercise: ExerciseRecord & { total_test_cases: number };
-  submissions: SubmissionRecord[];
 }
 
 export default function ChallengeDetailPage({
@@ -48,7 +47,14 @@ export default function ChallengeDetailPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = use(params);
-  const { user, systemStatus, refreshUser } = useAuth();
+  const {
+    progress,
+    hydrated,
+    toggleExerciseBookmark,
+    saveExerciseCode,
+    recordExerciseSubmission,
+  } = useLocalProgress();
+  const { systemStatus } = useSystemStatus();
   const { toast } = useToast();
 
   const [data, setData] = useState<ExerciseDetailResponse | null>(null);
@@ -57,8 +63,8 @@ export default function ChallengeDetailPage({
 
   const [code, setCode] = useState("");
   const [leftTab, setLeftTab] = useState<"statement" | "hints" | "submissions">("statement");
+  const [mobilePane, setMobilePane] = useState<"problem" | "editor">("problem");
   const [submitting, setSubmitting] = useState(false);
-  const [bookmarked, setBookmarked] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [errorContext, setErrorContext] = useState<AiErrorContext | null>(null);
   const [executionContext, setExecutionContext] = useState<AiExecutionContext | null>(null);
@@ -77,13 +83,10 @@ export default function ChallengeDetailPage({
   const [leftRatio, setLeftRatio] = useState(44);
   const splitRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
-  const loadedSlugRef = useRef<string | null>(null);
+  const codeInitSlugRef = useRef<string | null>(null);
 
-  const loadExercise = useCallback(async (silent = false) => {
-    const isNewSlug = loadedSlugRef.current !== slug;
-    if (!silent || isNewSlug) {
-      setLoading(true);
-    }
+  const loadExercise = useCallback(async () => {
+    setLoading(true);
     setError(null);
     try {
       const res = await fetch(`/api/exercises/${slug}`, { cache: "no-store" });
@@ -94,36 +97,62 @@ export default function ChallengeDetailPage({
       }
       const json = (await res.json()) as ExerciseDetailResponse;
       setData(json);
-      if (isNewSlug) {
-        loadedSlugRef.current = slug;
-        let restoredLocal: string | null = null;
-        try {
-          restoredLocal = localStorage.getItem(storageKey);
-        } catch {
-          // ignore
-        }
-        setCode(restoredLocal ?? json.submissions[0]?.source_code ?? json.exercise.starter_code);
-        setLatestTestResults([]);
-        setLatestJudgeStatus(null);
-        setExternalOutput(null);
-        setErrorContext(null);
-        setRevealedHints(0);
-        setSolutionUnlocked(false);
-      }
-      setBookmarked(Boolean(json.exercise.bookmarked));
+      codeInitSlugRef.current = null;
+      setLatestTestResults([]);
+      setLatestJudgeStatus(null);
+      setExternalOutput(null);
+      setErrorContext(null);
+      setRevealedHints(0);
+      setSolutionUnlocked(false);
     } catch {
       setError("Lỗi tải bài tập.");
     } finally {
-      if (!silent || isNewSlug) {
-        setLoading(false);
-      }
+      setLoading(false);
     }
-  }, [slug, storageKey]);
+  }, [slug]);
 
   useEffect(() => {
-    const t = setTimeout(() => loadExercise(), 0);
+    const t = setTimeout(() => {
+      void loadExercise();
+    }, 0);
     return () => clearTimeout(t);
   }, [loadExercise]);
+
+  const submissions = useMemo(() => {
+    if (!data) return [] as SubmissionRecord[];
+    return progress.submissions.filter((s) => s.exercise_id === data.exercise.id);
+  }, [data, progress.submissions]);
+
+  // Restore user's saved code once both exercise & localStorage progress are ready
+  useEffect(() => {
+    if (!hydrated || !data) return;
+    if (codeInitSlugRef.current === slug) return;
+    codeInitSlugRef.current = slug;
+    let restoredLocal: string | null = null;
+    try {
+      restoredLocal = localStorage.getItem(storageKey);
+    } catch {
+      // ignore
+    }
+    const storedCode =
+      progress.savedExerciseCode[slug] ??
+      restoredLocal ??
+      submissions[0]?.source_code ??
+      data.exercise.starter_code;
+    const frame = requestAnimationFrame(() => setCode(storedCode));
+    return () => cancelAnimationFrame(frame);
+  }, [hydrated, data, slug, storageKey, progress.savedExerciseCode, submissions]);
+
+  const handleCodeChange = useCallback(
+    (nextCode: string) => {
+      setCode(nextCode);
+      saveExerciseCode(slug, nextCode);
+    },
+    [slug, saveExerciseCode]
+  );
+
+  const bookmarked = data ? progress.exerciseBookmarks.includes(data.exercise.id) : false;
+  const solved = submissions.some((s) => s.status === "Accepted");
 
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
@@ -144,33 +173,17 @@ export default function ChallengeDetailPage({
     };
   }, []);
 
-  const handleToggleBookmark = async () => {
-    if (!user) {
-      toast({ title: "Vui lòng đăng nhập để lưu bài tập yêu thích", variant: "info" });
-      return;
-    }
-    const res = await fetch(`/api/exercises/${slug}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "toggle_bookmark" }),
+  const handleToggleBookmark = () => {
+    if (!data) return;
+    const nextBookmarked = toggleExerciseBookmark(data.exercise.id);
+    toast({
+      title: nextBookmarked ? "Đã lưu bài tập yêu thích" : "Đã bỏ lưu bài tập",
+      variant: "info",
     });
-    if (res.ok) {
-      const j = await res.json();
-      setBookmarked(j.bookmarked);
-      toast({ title: j.bookmarked ? "Đã lưu bài tập yêu thích" : "Đã bỏ lưu bài tập", variant: "info" });
-    }
   };
 
   const handleSubmit = async () => {
-    if (!user) {
-      toast({
-        title: "Đăng nhập để nộp bài chấm tự động",
-        description: "Hệ thống lưu lịch sử nộp bài và cộng XP theo tài khoản cá nhân.",
-        variant: "info",
-      });
-      return;
-    }
-
+    if (!data) return;
     const useJudge0 = Boolean(systemStatus?.judge0_configured);
     setSubmitting(true);
     setExternalOutput({
@@ -190,8 +203,19 @@ export default function ChallengeDetailPage({
       let j: {
         configured?: boolean;
         error?: string;
-        submission?: SubmissionRecord;
-        newly_unlocked_achievements?: Array<{ title: string; description: string; xp_bonus: number }>;
+        submission?: {
+          id: string;
+          status: SubmissionRecord["status"];
+          passed_tests: number;
+          total_tests: number;
+          execution_time_ms: number | null;
+          memory_used_kb: number | null;
+          compiler_output: string | null;
+          stderr: string | null;
+          stdout: string | null;
+          test_results: TestCaseResult[];
+          created_at: string;
+        };
       };
 
       if (useJudge0) {
@@ -213,7 +237,6 @@ export default function ChallengeDetailPage({
           return;
         }
       } else {
-        // Default mode: Compile once in Clang WASM Worker, execute each test case in isolated Runner Worker, verify on server!
         const prepRes = await fetch(`/api/exercises/${slug}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -309,7 +332,7 @@ export default function ChallengeDetailPage({
           setExternalOutput({
             status: "Runtime Error",
             stdout: "",
-            stderr: j.error || "Không thể lưu kết quả chấm bài.",
+            stderr: j.error || "Không thể chấm bài.",
             compileOutput: "",
             timeMs: null,
             memoryKb: null,
@@ -318,49 +341,65 @@ export default function ChallengeDetailPage({
         }
       }
 
-      const sub = j.submission;
-      if (!sub) return;
-      setLatestTestResults(sub.test_results || []);
-      setLatestJudgeStatus(sub.status);
-      setExternalOutput({
-        status: sub.status,
-        stdout: `Đạt ${sub.passed_tests}/${sub.total_tests} test cases (${vietnameseVerdictLabel(sub.status).label}).`,
-        stderr: sub.stderr || "",
-        compileOutput: sub.compiler_output || "",
-        timeMs: sub.execution_time_ms ?? null,
-        memoryKb: sub.memory_used_kb ?? null,
-        engineLabel: useJudge0 ? "Judge0" : "Clang WASM",
-        testResults: sub.test_results || [],
+      const gradedSub = j.submission;
+      if (!gradedSub) return;
+
+      // Save graded submission, XP, streak & achievements directly to localStorage
+      const { submission: savedSub, xpAwarded, newlyUnlocked } = recordExerciseSubmission({
+        exerciseId: data.exercise.id,
+        exerciseSlug: data.exercise.slug,
+        exerciseCode: data.exercise.code,
+        exerciseTitle: data.exercise.title,
+        xpReward: data.exercise.xp_reward,
+        language: "cpp",
+        sourceCode: code,
+        status: gradedSub.status,
+        passedTests: gradedSub.passed_tests,
+        totalTests: gradedSub.total_tests,
+        executionTimeMs: gradedSub.execution_time_ms,
+        memoryUsedKb: gradedSub.memory_used_kb,
+        compilerOutput: gradedSub.compiler_output,
+        stderr: gradedSub.stderr,
+        stdout: gradedSub.stdout,
+        testResults: gradedSub.test_results || [],
       });
 
-      if (sub.status === "Accepted") {
-        await refreshUser();
+      setLatestTestResults(savedSub.test_results || []);
+      setLatestJudgeStatus(savedSub.status);
+      setExternalOutput({
+        status: savedSub.status,
+        stdout: `Đạt ${savedSub.passed_tests}/${savedSub.total_tests} test cases (${vietnameseVerdictLabel(savedSub.status).label}).`,
+        stderr: savedSub.stderr || "",
+        compileOutput: savedSub.compiler_output || "",
+        timeMs: savedSub.execution_time_ms ?? null,
+        memoryKb: savedSub.memory_used_kb ?? null,
+        engineLabel: useJudge0 ? "Judge0" : "Clang WASM",
+        testResults: savedSub.test_results || [],
+      });
+
+      if (savedSub.status === "Accepted") {
         toast({
           title:
-            sub.xp_awarded > 0
-              ? `Accepted! +${sub.xp_awarded} XP`
+            xpAwarded > 0
+              ? `Accepted! +${xpAwarded} XP`
               : "Accepted! Vượt qua toàn bộ test cases!",
-          description: `${sub.passed_tests}/${sub.total_tests} test case chính xác.`,
+          description: `${savedSub.passed_tests}/${savedSub.total_tests} test case chính xác.`,
           variant: "success",
         });
-        if (Array.isArray(j.newly_unlocked_achievements)) {
-          for (const ach of j.newly_unlocked_achievements) {
-            toast({
-              title: `Mở khóa huy hiệu: ${ach.title}!`,
-              description: `${ach.description} (+${ach.xp_bonus} XP)`,
-              variant: "achievement",
-            });
-          }
+        for (const ach of newlyUnlocked) {
+          toast({
+            title: `Mở khóa huy hiệu: ${ach.title}!`,
+            description: `${ach.description} (+${ach.xp_bonus} XP)`,
+            variant: "achievement",
+          });
         }
       } else {
         toast({
-          title: `Kết quả chấm: ${sub.status}`,
-          description: `Đạt ${sub.passed_tests}/${sub.total_tests} test cases. Hãy kiểm tra lỗi hoặc nhờ Gia sư AI gợi ý!`,
+          title: `Kết quả chấm: ${savedSub.status}`,
+          description: `Đạt ${savedSub.passed_tests}/${savedSub.total_tests} test cases. Hãy kiểm tra lỗi hoặc nhờ Gia sư AI gợi ý!`,
           variant: "error",
         });
       }
-
-      await loadExercise(true);
     } finally {
       setSubmitting(false);
     }
@@ -382,38 +421,39 @@ export default function ChallengeDetailPage({
     );
   }
 
-  const { exercise, submissions } = data;
+  const { exercise } = data;
 
   return (
     <AppShell fullBleed>
       {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1424] px-4 py-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1424] px-2.5 sm:px-4 py-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Link
             href="/challenges"
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-blue-500/40"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-800 px-2 sm:px-2.5 py-1 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-blue-500/40"
           >
-            <ArrowLeft className="h-3.5 w-3.5" /> Danh sách
+            <ArrowLeft className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Danh sách</span>
           </Link>
-          <span className="font-mono text-xs font-bold text-slate-500">{exercise.code}</span>
-          <h1 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+          <span className="hidden sm:inline font-mono text-xs font-bold text-slate-500 shrink-0">{exercise.code}</span>
+          <h1 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
             {exercise.title}
           </h1>
-          <Badge className={difficultyBadgeClasses(exercise.difficulty)}>
+          <Badge className={`${difficultyBadgeClasses(exercise.difficulty)} shrink-0`}>
             {exercise.difficulty}
           </Badge>
-          {exercise.solved && (
-            <Badge className="border-emerald-500/30 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+          {solved && (
+            <Badge className="hidden md:inline-flex border-emerald-500/30 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 shrink-0">
               <CheckCircle2 className="h-3 w-3" /> Đã giải
             </Badge>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <Badge className="border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <Badge className="hidden sm:inline-flex border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400">
             <Zap className="h-3 w-3" /> +{exercise.xp_reward} XP
           </Badge>
           <button
+            type="button"
             onClick={handleToggleBookmark}
             className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border cursor-pointer ${
               bookmarked
@@ -427,14 +467,44 @@ export default function ChallengeDetailPage({
         </div>
       </div>
 
+      {/* Mobile Tab Switcher: Problem vs Code Editor */}
+      <div className="lg:hidden grid grid-cols-2 gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 p-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => setMobilePane("problem")}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition-colors cursor-pointer ${
+            mobilePane === "problem"
+              ? "bg-blue-600 text-white shadow-xs"
+              : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800"
+          }`}
+        >
+          <FileCode2 className="h-3.5 w-3.5" /> Đề bài &amp; Test
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane("editor")}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition-colors cursor-pointer ${
+            mobilePane === "editor"
+              ? "bg-blue-600 text-white shadow-xs"
+              : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800"
+          }`}
+        >
+          <Cpu className="h-3.5 w-3.5" /> Code Editor &amp; Chạy
+        </button>
+      </div>
+
       {/* 2-Column Resizable IDE */}
       <div
         ref={splitRef}
         style={{ "--split-left": `${leftRatio}%` } as React.CSSProperties}
-        className="flex flex-1 flex-col lg:grid lg:grid-cols-[var(--split-left)_10px_1fr] min-h-0 overflow-y-auto lg:overflow-hidden"
+        className="flex flex-1 flex-col lg:grid lg:grid-cols-[var(--split-left)_10px_1fr] min-h-0 overflow-hidden"
       >
         {/* Left Pane */}
-        <div className="lg:h-full lg:min-h-0 flex flex-col border-b lg:border-b-0 border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b1120] overflow-hidden">
+        <div
+          className={`${
+            mobilePane === "problem" ? "flex flex-1 min-h-0" : "hidden"
+          } lg:flex lg:h-full lg:min-h-0 flex-col border-b lg:border-b-0 border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b1120] overflow-hidden`}
+        >
           <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 px-3 py-2 bg-slate-50 dark:bg-slate-900/60">
             {[
               { id: "statement", label: "Đề bài", icon: FileCode2 },
@@ -622,6 +692,7 @@ export default function ChallengeDetailPage({
                           <button
                             onClick={() => {
                               setCode(exercise.solution_code);
+                              setMobilePane("editor");
                               toast({ title: "Đã nạp lời giải mẫu vào Editor", variant: "info" });
                             }}
                             className="text-blue-400 hover:underline cursor-pointer"
@@ -646,12 +717,7 @@ export default function ChallengeDetailPage({
 
             {leftTab === "submissions" && (
               <div className="space-y-3">
-                {!user ? (
-                  <EmptyState
-                    title="Đăng nhập để xem lịch sử nộp bài"
-                    description="Mỗi lần nộp bài của bạn sẽ được lưu trữ chi tiết kèm mã nguồn và kết quả chấm."
-                  />
-                ) : submissions.length === 0 ? (
+                {submissions.length === 0 ? (
                   <EmptyState
                     title="Chưa có lần nộp bài nào"
                     description="Viết lời giải ở khung Editor bên phải và bấm 'Nộp bài chấm điểm'."
@@ -702,6 +768,7 @@ export default function ChallengeDetailPage({
                         <button
                           onClick={() => {
                             setCode(sub.source_code);
+                            setMobilePane("editor");
                             toast({ title: "Đã tải lại mã nguồn của lần nộp này", variant: "info" });
                           }}
                           className="font-sans font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
@@ -730,10 +797,14 @@ export default function ChallengeDetailPage({
         </div>
 
         {/* Right Pane: Monaco Editor + WASM/Judge0 Runner */}
-        <div className="h-[620px] lg:h-full lg:min-h-0 min-w-0 overflow-hidden">
+        <div
+          className={`${
+            mobilePane === "editor" ? "flex flex-1 min-h-0 flex-col" : "hidden"
+          } lg:flex lg:h-full lg:min-h-0 lg:flex-col min-w-0 overflow-hidden`}
+        >
           <CodePlayground
             code={code}
-            onChange={setCode}
+            onChange={handleCodeChange}
             defaultCode={exercise.starter_code}
             language="cpp"
             storageKey={storageKey}

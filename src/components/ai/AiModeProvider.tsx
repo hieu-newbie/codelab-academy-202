@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { useAuth } from "@/components/providers";
+import { useSystemStatus } from "@/components/providers";
 import type { AiModePreference, AiProviderMode } from "@/lib/ai-tutor-shared";
 import {
   checkWebGpuSupport,
@@ -14,6 +14,12 @@ import {
 } from "@/lib/webllm-tutor";
 
 export type WebLlmStatus = "idle" | "checking" | "downloading" | "ready" | "error";
+export type UserApiKeyProvider = "gemini" | "groq";
+
+interface StoredUserAiKey {
+  provider: UserApiKeyProvider;
+  apiKey: string;
+}
 
 interface AiModeContextValue {
   /** Effective provider mode displayed on "Hỏi AI" button and headers */
@@ -22,6 +28,11 @@ interface AiModeContextValue {
   preference: AiModePreference;
   /** Whether server has GEMINI_API_KEY / external AI key configured */
   serverGeminiConfigured: boolean;
+  /** Whether either server env OR user-entered browser key is ready */
+  cloudAiReady: boolean;
+  /** Optional user-entered API key stored locally in browser only */
+  userApiKey: string;
+  userApiKeyProvider: UserApiKeyProvider;
   serverProviderLabel: string;
   /** WebGPU capability check result */
   webGpu: WebGpuCheckResult & { checked: boolean };
@@ -33,6 +44,9 @@ interface AiModeContextValue {
   /** Latest automatic fallback notice (e.g. quota exceeded / invalid key / network drop) */
   fallbackNotice: string | null;
   setPreference: (next: AiModePreference) => void;
+  saveUserApiKey: (apiKey: string, provider?: UserApiKeyProvider) => void;
+  clearUserApiKey: () => void;
+  getCustomApiHeaders: () => Record<string, string>;
   setWebLlmModelKey: (next: WebLlmModelKey) => void;
   checkWebGpu: () => Promise<WebGpuCheckResult>;
   enableWebLlm: (modelOverride?: WebLlmModelKey) => Promise<boolean>;
@@ -44,13 +58,21 @@ interface AiModeContextValue {
 const AiModeContext = createContext<AiModeContextValue | null>(null);
 
 const PREF_STORAGE_KEY = "codelab:ai_mode_preference";
+const USER_KEY_STORAGE_KEY = "codelab:user_ai_key:v1";
+
+export function detectApiKeyProvider(key: string): UserApiKeyProvider {
+  return key.trim().startsWith("gsk_") ? "groq" : "gemini";
+}
 
 export function AiModeProvider({ children }: { children: React.ReactNode }) {
-  const { systemStatus } = useAuth();
+  const { systemStatus } = useSystemStatus();
   const serverGeminiConfigured = Boolean(systemStatus?.ai_tutor_configured);
   const serverProviderLabel = systemStatus?.ai_provider || "Gợi ý thông minh Offline";
 
   const [preference, setPreferenceState] = useState<AiModePreference>("auto");
+  const [userApiKey, setUserApiKey] = useState<string>("");
+  const [userApiKeyProvider, setUserApiKeyProvider] = useState<UserApiKeyProvider>("gemini");
+
   const [webGpu, setWebGpu] = useState<WebGpuCheckResult & { checked: boolean }>({
     checked: false,
     supported: false,
@@ -68,17 +90,30 @@ export function AiModeProvider({ children }: { children: React.ReactNode }) {
   const [webLlmError, setWebLlmError] = useState<string | null>(null);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
 
-  // Restore saved preference (never auto-load WebLLM weights without explicit user click!)
+  // Restore saved preference & optional browser-local user API key
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(PREF_STORAGE_KEY);
-      if (saved === "offline" || saved === "auto" || saved === "gemini") {
-        const id = requestAnimationFrame(() => setPreferenceState(saved));
-        return () => cancelAnimationFrame(id);
+    const id = requestAnimationFrame(() => {
+      try {
+        const saved = localStorage.getItem(PREF_STORAGE_KEY);
+        if (saved === "offline" || saved === "auto" || saved === "gemini") {
+          setPreferenceState(saved);
+        }
+        const rawKey = localStorage.getItem(USER_KEY_STORAGE_KEY);
+        if (rawKey) {
+          const parsed = JSON.parse(rawKey) as Partial<StoredUserAiKey>;
+          if (typeof parsed.apiKey === "string" && parsed.apiKey.trim()) {
+            const cleaned = parsed.apiKey.trim();
+            setUserApiKey(cleaned);
+            setUserApiKeyProvider(
+              parsed.provider === "groq" ? "groq" : detectApiKeyProvider(cleaned)
+            );
+          }
+        }
+      } catch {
+        // ignore storage errors
       }
-    } catch {
-      // ignore storage errors
-    }
+    });
+    return () => cancelAnimationFrame(id);
   }, []);
 
   const setPreference = useCallback((next: AiModePreference) => {
@@ -94,6 +129,43 @@ export function AiModeProvider({ children }: { children: React.ReactNode }) {
       // ignore
     }
   }, []);
+
+  const saveUserApiKey = useCallback((apiKey: string, provider?: UserApiKeyProvider) => {
+    const cleaned = apiKey.trim();
+    if (!cleaned) return;
+    const resolvedProvider = provider ?? detectApiKeyProvider(cleaned);
+    setUserApiKey(cleaned);
+    setUserApiKeyProvider(resolvedProvider);
+    setFallbackNotice(null);
+    setPreferenceState("auto");
+    try {
+      localStorage.setItem(
+        USER_KEY_STORAGE_KEY,
+        JSON.stringify({ provider: resolvedProvider, apiKey: cleaned } satisfies StoredUserAiKey)
+      );
+      localStorage.setItem(PREF_STORAGE_KEY, "auto");
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const clearUserApiKey = useCallback(() => {
+    setUserApiKey("");
+    setUserApiKeyProvider("gemini");
+    try {
+      localStorage.removeItem(USER_KEY_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const getCustomApiHeaders = useCallback((): Record<string, string> => {
+    if (!userApiKey.trim()) return {};
+    return {
+      "x-codelab-ai-key": userApiKey.trim(),
+      "x-codelab-ai-provider": userApiKeyProvider,
+    };
+  }, [userApiKey, userApiKeyProvider]);
 
   const runWebGpuCheck = useCallback(async () => {
     const result = await checkWebGpuSupport();
@@ -154,13 +226,15 @@ export function AiModeProvider({ children }: { children: React.ReactNode }) {
     setFallbackNotice(null);
   }, []);
 
+  const cloudAiReady = serverGeminiConfigured || Boolean(userApiKey.trim());
+
   // Compute effective display mode for "Hỏi AI" button & headers
   let activeMode: AiProviderMode;
   if (preference === "webllm" && webLlmStatus === "ready") {
     activeMode = "webllm";
   } else if (preference === "offline" || fallbackNotice) {
     activeMode = "offline";
-  } else if (serverGeminiConfigured) {
+  } else if (cloudAiReady) {
     activeMode = "gemini";
   } else {
     activeMode = "offline";
@@ -172,6 +246,9 @@ export function AiModeProvider({ children }: { children: React.ReactNode }) {
         activeMode,
         preference,
         serverGeminiConfigured,
+        cloudAiReady,
+        userApiKey,
+        userApiKeyProvider,
         serverProviderLabel,
         webGpu,
         webLlmStatus,
@@ -180,6 +257,9 @@ export function AiModeProvider({ children }: { children: React.ReactNode }) {
         webLlmError,
         fallbackNotice,
         setPreference,
+        saveUserApiKey,
+        clearUserApiKey,
+        getCustomApiHeaders,
         setWebLlmModelKey,
         checkWebGpu: runWebGpuCheck,
         enableWebLlm,

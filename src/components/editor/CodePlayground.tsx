@@ -22,7 +22,7 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
-import { useAuth, useTheme, useToast } from "@/components/providers";
+import { useSystemStatus, useTheme, useToast } from "@/components/providers";
 import { AiModeBadgePill } from "@/components/ai/AiModeSettingsPanel";
 import { Badge, Button } from "@/components/ui/primitives";
 import { DEFAULT_EXECUTION_TIMEOUT_MS, runCppInBrowser } from "@/lib/cpp-wasm-runner";
@@ -172,7 +172,7 @@ export function CodePlayground({
   onErrorContextChange,
   onExecutionContextChange,
 }: CodePlaygroundProps) {
-  const { systemStatus } = useAuth();
+  const { systemStatus } = useSystemStatus();
   const { theme } = useTheme();
   const { toast } = useToast();
 
@@ -578,10 +578,10 @@ export function CodePlayground({
     <div
       ref={containerRef}
       onKeyDown={handleContainerKeyDown}
-      className="flex h-full min-h-[540px] lg:min-h-0 flex-col overflow-hidden bg-white dark:bg-[#0d1424]"
+      className="flex h-full min-h-0 flex-col overflow-hidden bg-white dark:bg-[#0d1424]"
     >
       {/* Editor Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#11192e] px-3 py-2 shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#11192e] px-2 sm:px-3 py-1.5 sm:py-2 shrink-0">
         <div className="flex items-center gap-2 shrink-0">
           {allowLanguageSwitch && onLanguageChange ? (
             <select
@@ -650,7 +650,9 @@ export function CodePlayground({
             >
               <Bot className="h-3.5 w-3.5 text-blue-500" />
               <span>Hỏi AI</span>
-              <AiModeBadgePill />
+              <span className="hidden sm:inline-flex">
+                <AiModeBadgePill />
+              </span>
             </Button>
           )}
           <Button
@@ -667,14 +669,16 @@ export function CodePlayground({
           </Button>
           {onSubmit && (
             <Button size="sm" variant="primary" onClick={onSubmit} loading={submitting}>
-              <Send className="h-3.5 w-3.5" /> {submitLabel}
+              <Send className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{submitLabel}</span>
+              <span className="sm:hidden">Nộp bài</span>
             </Button>
           )}
         </div>
       </div>
 
       {/* Monaco Editor Pane */}
-      <div className="relative flex-1 min-h-[220px] overflow-hidden">
+      <div className="relative flex-1 min-h-[160px] overflow-hidden">
         <MonacoEditor
           height="100%"
           language={monacoLang}
@@ -784,7 +788,7 @@ export function CodePlayground({
                 value={stdin}
                 onChange={(e) => setStdin(e.target.value)}
                 placeholder="Ví dụ:\n3 5"
-                className="flex-1 w-full resize-none rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-2.5 font-mono text-xs outline-none focus:border-blue-500"
+                className="flex-1 w-full resize-none rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 p-2.5 font-mono text-base sm:text-xs outline-none focus:border-blue-500"
               />
             </div>
           )}

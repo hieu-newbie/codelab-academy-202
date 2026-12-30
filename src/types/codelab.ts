@@ -1,4 +1,3 @@
-export type UserRole = "student" | "admin";
 export type ThemeMode = "dark" | "light";
 export type CourseLanguage = "cpp" | "html" | "css" | "javascript";
 export type DifficultyLevel = "Cơ bản" | "Trung cấp" | "Nâng cao";
@@ -22,21 +21,12 @@ export type QuizQuestionType =
   | "predict_output"
   | "find_bug";
 
-export interface UserProfile {
-  id: string;
-  email: string;
-  full_name: string;
-  username: string;
-  avatar_url: string | null;
-  bio: string;
-  role: UserRole;
-  xp: number;
-  level: number;
-  theme: ThemeMode;
-  preferred_language: CourseLanguage;
-  total_study_minutes: number;
-  bugs_fixed_count: number;
-  created_at: string;
+export interface SystemStatus {
+  judge0_configured: boolean;
+  ai_tutor_configured: boolean;
+  ai_default_mode?: "gemini" | "offline";
+  ai_offline_ready?: boolean;
+  ai_provider: string | null;
 }
 
 export interface GlossaryTerm {
@@ -228,8 +218,8 @@ export interface TestCaseResult {
 
 export interface SubmissionRecord {
   id: string;
-  user_id: string;
   exercise_id: string;
+  exercise_slug?: string;
   exercise_title?: string;
   exercise_code?: string;
   language: string;
@@ -281,8 +271,8 @@ export interface QuizRecord {
 
 export interface QuizAttemptRecord {
   id: string;
-  user_id: string;
   quiz_id: string;
+  quiz_slug?: string;
   quiz_title?: string;
   score: number;
   max_score: number;
@@ -317,67 +307,8 @@ export interface DailyActivityPoint {
   study_minutes: number;
 }
 
-export interface DashboardData {
-  profile: UserProfile;
-  streak: {
-    current_streak: number;
-    longest_streak: number;
-    last_active_date: string | null;
-  };
-  stats: {
-    completed_lessons: number;
-    total_lessons: number;
-    solved_exercises: number;
-    total_submissions: number;
-    accepted_submissions: number;
-    accuracy_rate: number;
-    total_study_minutes: number;
-    quizzes_passed: number;
-  };
-  enrolled_courses: CourseRecord[];
-  in_progress_lessons: Array<{
-    lesson_id: string;
-    lesson_slug: string;
-    lesson_title: string;
-    course_slug: string;
-    course_title: string;
-    language: CourseLanguage;
-    updated_at: string;
-  }>;
-  continue_lesson: {
-    lesson_slug: string;
-    lesson_title: string;
-    course_slug: string;
-    course_title: string;
-    section_title: string;
-    language: CourseLanguage;
-  } | null;
-  recommended_lessons: Array<{
-    lesson_id: string;
-    lesson_slug: string;
-    lesson_title: string;
-    course_slug: string;
-    course_title: string;
-    estimated_minutes: number;
-    xp_reward: number;
-    language: CourseLanguage;
-  }>;
-  achievements: AchievementRecord[];
-  activity_daily: DailyActivityPoint[];
-  activity_weekly: DailyActivityPoint[];
-  activity_monthly: DailyActivityPoint[];
-  weak_topics: Array<{ topic: string; misses: number }>;
-  system_status: {
-    database_mode: "supabase" | "sqlite_local";
-    judge0_configured: boolean;
-    ai_tutor_configured: boolean;
-    ai_provider: string | null;
-  };
-}
-
 export interface AiConversationRecord {
   id: string;
-  user_id: string;
   title: string;
   course_id: string | null;
   lesson_id: string | null;
@@ -389,26 +320,18 @@ export interface AiConversationRecord {
   updated_at: string;
 }
 
+export interface AiImageAttachment {
+  dataUrl: string;
+  mimeType: string;
+  name?: string;
+}
+
 export interface AiMessageRecord {
   id: string;
   conversation_id: string;
   role: "user" | "assistant";
   content: string;
   code_context: string | null;
+  images?: AiImageAttachment[];
   created_at: string;
-}
-
-export interface BugReportRecord {
-  id: string;
-  user_id: string;
-  reporter_name?: string;
-  reporter_email?: string;
-  target_type: "lesson" | "exercise" | "quiz" | "system";
-  target_id: string;
-  target_title: string;
-  description: string;
-  status: "open" | "in_review" | "resolved";
-  admin_note: string | null;
-  created_at: string;
-  updated_at: string;
 }

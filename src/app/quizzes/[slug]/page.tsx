@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useCallback, useEffect, useState } from "react";
+import React, { use, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -14,10 +14,10 @@ import {
   Zap,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
-import { useAuth, useToast } from "@/components/providers";
+import { useLocalProgress, useToast } from "@/components/providers";
 import { Badge, Button, Card, ErrorState, InlineRichText, LoadingState } from "@/components/ui/primitives";
 import { formatRelativeDate } from "@/lib/utils";
-import type { QuizAttemptRecord, QuizQuestionRecord, QuizRecord } from "@/types/codelab";
+import type { QuizQuestionRecord, QuizRecord } from "@/types/codelab";
 
 const QUESTION_TYPE_LABEL: Record<string, string> = {
   single_choice: "Trắc nghiệm một đáp án",
@@ -53,12 +53,11 @@ export default function QuizDetailPage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = use(params);
-  const { user, refreshUser } = useAuth();
+  const { progress, recordQuizAttempt } = useLocalProgress();
   const { toast } = useToast();
 
   const [quiz, setQuiz] = useState<QuizRecord | null>(null);
   const [questions, setQuestions] = useState<QuizQuestionRecord[]>([]);
-  const [attempts, setAttempts] = useState<QuizAttemptRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,7 +79,6 @@ export default function QuizDetailPage({
       const data = await res.json();
       setQuiz(data.quiz);
       setQuestions(data.questions || []);
-      setAttempts(data.attempts || []);
     } catch {
       setError("Lỗi tải bài kiểm tra.");
     } finally {
@@ -89,9 +87,16 @@ export default function QuizDetailPage({
   }, [slug]);
 
   useEffect(() => {
-    const t = setTimeout(() => loadQuiz(), 0);
+    const t = setTimeout(() => {
+      void loadQuiz();
+    }, 0);
     return () => clearTimeout(t);
   }, [loadQuiz]);
+
+  const attempts = useMemo(() => {
+    if (!quiz) return [];
+    return progress.quizAttempts.filter((a) => a.quiz_id === quiz.id).slice(0, 15);
+  }, [quiz, progress.quizAttempts]);
 
   useEffect(() => {
     if (loading || graded || !quiz) return;
@@ -109,15 +114,7 @@ export default function QuizDetailPage({
   };
 
   const handleSubmit = async () => {
-    if (!user) {
-      toast({
-        title: "Vui lòng đăng nhập để nộp bài kiểm tra",
-        description: "Hệ thống sẽ chấm điểm tự động, lưu lịch sử và phân tích chủ đề cần ôn tập.",
-        variant: "info",
-      });
-      return;
-    }
-
+    if (!quiz) return;
     setSubmitting(true);
     try {
       const res = await fetch(`/api/quizzes/${slug}`, {
@@ -130,24 +127,39 @@ export default function QuizDetailPage({
         toast({ title: data.error || "Không thể chấm bài kiểm tra", variant: "error" });
         return;
       }
-      setGraded(data);
-      await refreshUser();
-      await loadQuiz();
+
+      const { xpAwarded, newlyUnlocked } = recordQuizAttempt({
+        quizId: quiz.id,
+        quizSlug: quiz.slug,
+        quizTitle: quiz.title,
+        xpReward: quiz.xp_reward,
+        score: data.score,
+        maxScore: data.max_score,
+        percentage: data.percentage,
+        passed: Boolean(data.passed),
+        weakTopics: Array.isArray(data.weak_topics) ? data.weak_topics : [],
+        bugsFoundCount: Number(data.bugs_found_count || 0),
+        durationSeconds: elapsedSec,
+      });
+
+      setGraded({
+        ...data,
+        xp_awarded: xpAwarded,
+      });
+
       toast({
         title: data.passed
-          ? `Xuất sắc! Đạt ${data.percentage}%${data.xp_awarded > 0 ? ` (+${data.xp_awarded} XP)` : ""}`
-          : `Kết quả: ${data.percentage}% (Chưa đạt mốc ${quiz?.pass_score_percent}%)`,
+          ? `Xuất sắc! Đạt ${data.percentage}%${xpAwarded > 0 ? ` (+${xpAwarded} XP)` : ""}`
+          : `Kết quả: ${data.percentage}% (Chưa đạt mốc ${quiz.pass_score_percent}%)`,
         description: "Xem lời giải chi tiết cho từng câu hỏi ngay bên dưới.",
         variant: data.passed ? "success" : "info",
       });
-      if (Array.isArray(data.newly_unlocked_achievements)) {
-        for (const ach of data.newly_unlocked_achievements) {
-          toast({
-            title: `Mở khóa huy hiệu: ${ach.title}!`,
-            description: `${ach.description} (+${ach.xp_bonus} XP)`,
-            variant: "achievement",
-          });
-        }
+      for (const ach of newlyUnlocked) {
+        toast({
+          title: `Mở khóa huy hiệu: ${ach.title}!`,
+          description: `${ach.description} (+${ach.xp_bonus} XP)`,
+          variant: "achievement",
+        });
       }
     } finally {
       setSubmitting(false);

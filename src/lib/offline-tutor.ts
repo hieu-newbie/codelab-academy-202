@@ -671,10 +671,134 @@ function isAskingAboutCurrentCode(message: string, ctx: TutorContext): boolean {
   return false;
 }
 
+function extractInlineCodeFromMessage(message: string): { code: string; question: string } | null {
+  // 1) Fenced code block ```cpp ... ```
+  const fenced = message.match(/```[a-zA-Z0-9+#-]*\n([\s\S]+?)```/);
+  if (fenced && fenced[1].trim().length >= 12) {
+    const code = fenced[1].trim();
+    const question = message.replace(fenced[0], "").trim();
+    return { code, question };
+  }
+
+  // 2) Raw pasted C++ / JS / Python / HTML code directly inside chat input
+  const hasCodeIndicators =
+    /#include\s*<|int\s+main\s*\(|using\s+namespace\s+std|\b(cout\s*<<|cin\s*>>)\b|(?:for|while)\s*\([^)]*;[^)]*\)\s*\{|function\s+\w+\s*\([^)]*\)\s*\{|\b(?:const|let|var)\s+\w+\s*=|\bdef\s+\w+\s*\([^)]*\)\s*:|<\s*(?:div|html|body|form|table|section)\b/i.test(
+      message
+    );
+  if (hasCodeIndicators && (message.includes("\n") || message.includes(";") || message.includes("{") || message.includes(":"))) {
+    return { code: message.trim(), question: message.trim() };
+  }
+
+  return null;
+}
+
+function detectCodeLanguage(code: string, fallbackLang?: string | null): "cpp" | "javascript" | "python" | "html" | "css" {
+  if (/#include\s*<|\bint\s+main\s*\(|\busing\s+namespace\s+std|\b(cout|cin)\b/.test(code)) return "cpp";
+  if (/\bdef\s+\w+\s*\(|\bprint\s*\(|\belif\b|\bimport\s+\w+\s*$/m.test(code)) return "python";
+  if (/<!DOCTYPE|<html|<div|<button|<form|<img\b/i.test(code)) return "html";
+  if (/\b(const|let|var|function|async|await|document\.|console\.log|addEventListener|=>)\b/.test(code)) return "javascript";
+  if (/^[.#]?[a-zA-Z0-9_-]+\s*\{[^}]*:[^}]*\}/m.test(code) && !/;.*\breturn\b/.test(code)) return "css";
+  if (fallbackLang === "javascript" || fallbackLang === "html" || fallbackLang === "css") return fallbackLang;
+  return "cpp";
+}
+
+function analyzeJsCodeStatically(code: string): OfflineFinding[] {
+  const findings: OfflineFinding[] = [];
+  const lines = code.replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    const ln = i + 1;
+    if (/\.sort\s*\(\s*\)/.test(t)) {
+      findings.push({
+        category: "type_or_comparison",
+        line: ln,
+        title: `\`Array.sort()\` không có hàm so sánh ở dòng ${ln}`,
+        explanation: "Trong JavaScript, `.sort()` mặc định sắp xếp theo **chuỗi từ điển** nên `[10, 2, 1].sort()` sẽ ra `[1, 10, 2]`!",
+        hint: `Nếu sắp xếp số, hãy truyền hàm so sánh: \`.sort((a, b) => a - b)\` (tăng dần) tại dòng ${ln}.`,
+      });
+    }
+    if (/addEventListener\s*\(\s*['"][^'"]+['"]\s*,\s*[a-zA-Z_$][\w$]*\s*\(\s*\)\s*\)/.test(t)) {
+      findings.push({
+        category: "type_or_comparison",
+        line: ln,
+        title: `Gọi trực tiếp hàm trong \`addEventListener\` tại dòng ${ln}`,
+        explanation: "Thêm dấu `()` sau tên hàm sẽ chạy hàm đó **ngay lúc đăng ký sự kiện** thay vì chờ người dùng bấm.",
+        hint: `Bỏ dấu \`()\` để truyền tham chiếu hàm (ví dụ \`addEventListener("click", handleClick)\`) tại dòng ${ln}.`,
+      });
+    }
+    if (/\bres\.json\s*\(\s*\)/.test(t) && !/\bawait\b/.test(t) && !/\.then\s*\(/.test(t)) {
+      findings.push({
+        category: "type_or_comparison",
+        line: ln,
+        title: `Có thể đang thiếu \`await\` trước \`res.json()\` tại dòng ${ln}`,
+        explanation: "`res.json()` trả về một `Promise`, nếu thiếu `await` thì biến sẽ nhận `Promise { <pending> }` thay vì dữ liệu JSON.",
+        hint: `Thêm từ khóa \`await\` trước \`res.json()\` (trong hàm \`async\`) tại dòng ${ln}.`,
+      });
+    }
+    if (/\bvar\s+\w+/.test(t)) {
+      findings.push({
+        category: "type_or_comparison",
+        line: ln,
+        title: `Nên thay \`var\` bằng \`const\` hoặc \`let\` tại dòng ${ln}`,
+        explanation: "`var` có phạm vi theo hàm (function-scope) và bị hoisting nên rất dễ gây lỗi trong vòng lặp hoặc callback bất đồng bộ.",
+        hint: `Dùng \`const\` cho biến không đổi hoặc \`let\` nếu cần gán lại tại dòng ${ln}.`,
+      });
+    }
+    if (/\bif\s*\([^)]*(?<![=!<>])==(?!=)[^)]*\)/.test(t)) {
+      findings.push({
+        category: "type_or_comparison",
+        line: ln,
+        title: `Dùng so sánh lỏng \`==\` thay vì \`===\` tại dòng ${ln}`,
+        explanation: "Toán tử `==` trong JS tự ép kiểu ngầm (`\"0\" == false` là `true`), dễ gây bug khó phát hiện.",
+        hint: `Chuyển sang so sánh chặt \`===\` (và \`!==\`) tại dòng ${ln}.`,
+      });
+    }
+  }
+  return findings;
+}
+
+function analyzePythonCodeStatically(code: string): OfflineFinding[] {
+  const findings: OfflineFinding[] = [];
+  const lines = code.replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    const ln = i + 1;
+    if (/^def\s+\w+\s*\([^)]*=\s*(\[\s*\]|\{\s*\})/.test(t)) {
+      findings.push({
+        category: "type_or_comparison",
+        line: ln,
+        title: `Tham số mặc định kiểu mutable (\`[]\` hoặc \`{}\`) tại dòng ${ln}`,
+        explanation: "Trong Python, tham số mặc định `[]`/`{}` chỉ được tạo **1 lần duy nhất**, khiến các lần gọi hàm sau dùng chung cùng một danh sách!",
+        hint: `Đổi sang \`param=None\` rồi kiểm tra \`if param is None: param = []\` bên trong hàm.`,
+      });
+    }
+    if (/^(if|elif|while)\s+[^:=]*(?<![=!<>])=(?!=)/.test(t)) {
+      findings.push({
+        category: "type_or_comparison",
+        line: ln,
+        title: `Dùng nhầm dấu gán \`=\` trong câu lệnh điều kiện tại dòng ${ln}`,
+        explanation: "So sánh bằng trong Python phải dùng hai dấu bằng `==`.",
+        hint: `Sửa \`=\` thành \`==\` tại dòng ${ln}.`,
+      });
+    }
+  }
+  return findings;
+}
+
+function appendOfflineImageNote(reply: string, imageCount: number): string {
+  if (imageCount <= 0) return reply;
+  return [
+    reply,
+    "",
+    "---",
+    `> **Lưu ý về ${imageCount} hình ảnh bạn vừa gửi:** Hình ảnh đã được lưu và hiển thị trong cuộc trò chuyện. Tuy nhiên chế độ **Offline** không chạy mô hình thị giác (Vision) nên chưa đọc trực tiếp chữ/code bên trong ảnh được. Để AI **đọc ảnh chụp đề bài & ảnh lỗi code trực tiếp**, hãy bấm nút **\"Thêm key AI miễn phí\"** ở thanh trên và dán key **Google Gemini** hoặc **Groq Vision** (miễn phí 100%, bật trong 10 giây)!`,
+  ].join("\n");
+}
+
 /**
  * Pure, deterministic smart offline coding tutor (works on BOTH server and client with zero API key).
- * Combines 25+ Vietnamese CS/C++/STL/Web knowledge topics + conversation context + static C++ bug analysis.
- * Never dumps a complete graded exercise solution; points out exact error lines and step-by-step fix directions.
+ * Combines 75+ Vietnamese CS/C++/STL/Algorithm/Web/Systems knowledge topics, live math/base/quadratic/complexity solver,
+ * problem-to-algorithm architect, full CODELAB curriculum retrieval, conversation memory, and multi-language static bug analysis.
  */
 export function generateOfflineTutorReply(params: {
   message: string;
@@ -682,40 +806,79 @@ export function generateOfflineTutorReply(params: {
   context: TutorContext;
 }): string {
   const { message, history, context } = params;
-  const code = context.codeContext?.trim() ?? "";
-  const isCpp = !context.courseLanguage || context.courseLanguage === "cpp";
+  const imageCount = context.images?.length ?? 0;
+  const inlineExtracted = !context.codeContext?.trim() ? extractInlineCodeFromMessage(message) : null;
+  const code = context.codeContext?.trim() || inlineExtracted?.code || "";
+  const effectiveContext: TutorContext = inlineExtracted
+    ? { ...context, codeContext: code }
+    : context;
+  const detectedLang = code ? detectCodeLanguage(code, effectiveContext.courseLanguage) : "cpp";
 
-  // 1) If user has no code attached, OR is explicitly asking about a CS/programming topic (e.g. "học về map", "so sánh stack và queue")
-  // rather than debugging their editor code -> answer directly from the trained Vietnamese knowledge base!
+  // 1) If user has no code attached (and didn't paste code inline) -> answer via Smart Knowledge + Live Solver + Curriculum + Problem Architect!
   if (!code) {
-    return answerKnowledgeQueryOffline({ message, history, context });
+    // If user ONLY sent image(s) with default auto prompt and no specific text question
+    if (
+      imageCount > 0 &&
+      /hãy đọc kỹ hình ảnh tôi vừa gửi/i.test(message.trim())
+    ) {
+      return [
+        `### Đã nhận ${imageCount} hình ảnh của bạn!`,
+        "",
+        "Hiện tại bạn đang ở chế độ **Offline thông minh** (chạy nội bộ không dùng AI Cloud), nên hệ thống chưa thể đọc trực tiếp chữ hoặc đoạn code nằm bên trong file ảnh.",
+        "",
+        "**2 cách để mình phân tích ngay lập tức:**",
+        "1. **Bật AI đọc ảnh (Vision) miễn phí trong 10 giây (Khuyên dùng):** Bấm nút **\"Thêm key AI miễn phí\"** ở thanh công cụ phía trên rồi dán khóa miễn phí từ **Google AI Studio (Gemini Vision)** hoặc **Groq (Llama 4 Scout Vision)** — sau đó gửi lại ảnh này để AI đọc chính xác từng dòng code/đề bài trong ảnh!",
+        "2. **Hoặc copy & dán trực tiếp nội dung:** Dán đoạn code lỗi hoặc đề bài (hỗ trợ dài tới **30.000 ký tự**) vào khung chat bên dưới để chế độ Offline phân tích lỗi và thiết kế thuật toán ngay cho bạn.",
+      ].join("\n");
+    }
+
+    return appendOfflineImageNote(
+      answerKnowledgeQueryOffline({ message, history, context: effectiveContext }),
+      imageCount
+    );
   }
 
-  const askingOwnCode = isAskingAboutCurrentCode(message, context);
-  const topicMatches = matchOfflineTopics(message, context);
-  if (!askingOwnCode && topicMatches.length > 0 && context.mode !== "debug") {
-    return answerKnowledgeQueryOffline({ message, history, context });
+  const askingOwnCode = Boolean(inlineExtracted) || isAskingAboutCurrentCode(message, effectiveContext);
+  const topicMatches = matchOfflineTopics(inlineExtracted?.question || message, effectiveContext);
+  if (!askingOwnCode && topicMatches.length > 0 && effectiveContext.mode !== "debug") {
+    return appendOfflineImageNote(
+      answerKnowledgeQueryOffline({ message, history, context: effectiveContext }),
+      imageCount
+    );
   }
 
-  const findings = isCpp ? analyzeCppCodeStatically(code, context) : [];
+  const findings =
+    detectedLang === "cpp"
+      ? analyzeCppCodeStatically(code, effectiveContext)
+      : detectedLang === "javascript"
+      ? analyzeJsCodeStatically(code)
+      : detectedLang === "python"
+      ? analyzePythonCodeStatically(code)
+      : [];
 
   // 2) If user explicitly asks to explain their own code and there's no hard compile/runtime error
   const askingExplainOwnCode =
-    context.mode === "explain" &&
+    effectiveContext.mode === "explain" &&
     askingOwnCode &&
-    !context.compileOutput?.trim() &&
-    context.executionStatus !== "Wrong Answer" &&
-    context.executionStatus !== "Time Limit Exceeded" &&
-    context.executionStatus !== "Runtime Error";
+    !effectiveContext.compileOutput?.trim() &&
+    effectiveContext.executionStatus !== "Wrong Answer" &&
+    effectiveContext.executionStatus !== "Time Limit Exceeded" &&
+    effectiveContext.executionStatus !== "Runtime Error";
 
   if (askingExplainOwnCode) {
-    return buildOfflineExplainReply(code, findings, context);
+    return appendOfflineImageNote(buildOfflineExplainReply(code, findings, effectiveContext), imageCount);
   }
 
   if (findings.length === 0) {
     // If user asked a concept question while code happened to be in editor, answer the concept!
-    if (topicMatches.length > 0) {
-      return answerKnowledgeQueryOffline({ message, history, context });
+    if (!inlineExtracted && topicMatches.length > 0) {
+      return appendOfflineImageNote(
+        answerKnowledgeQueryOffline({ message, history, context: effectiveContext }),
+        imageCount
+      );
+    }
+    if (inlineExtracted) {
+      return appendOfflineImageNote(buildOfflineExplainReply(code, findings, effectiveContext), imageCount);
     }
 
     const lines: string[] = ["### Phân tích code hiện tại (Chế độ Offline thông minh)", ""];
@@ -726,7 +889,7 @@ export function generateOfflineTutorReply(params: {
       lines.push(
         "- **Gợi ý kiểm tra thêm:** Hãy thử thêm các test biên (`0`, số âm, dữ liệu lớn nhất theo đề bài) và đảm bảo tên biến đặt rõ nghĩa."
       );
-      return lines.join("\n");
+      return appendOfflineImageNote(lines.join("\n"), imageCount);
     }
 
     // No static bug matched yet -> provide structured problem-guided debugging steps (NO full solution!)
@@ -745,7 +908,7 @@ export function generateOfflineTutorReply(params: {
     if (context.problemHints && context.problemHints.length > 0) {
       lines.push(`4. **Gợi ý tư duy của bài:** ${context.problemHints[0]}`);
     }
-    return lines.join("\n");
+    return appendOfflineImageNote(lines.join("\n"), imageCount);
   }
 
   const lines: string[] = [
@@ -774,5 +937,5 @@ export function generateOfflineTutorReply(params: {
     "**Bước tiếp theo:** Hãy sửa lần lượt từ mục #1, nhấn **`Ctrl + Enter`** để chạy thử lại với `Input (stdin)`, sau đó kiểm tra lại kết quả!"
   );
 
-  return lines.join("\n");
+  return appendOfflineImageNote(lines.join("\n"), imageCount);
 }

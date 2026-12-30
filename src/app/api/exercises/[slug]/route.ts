@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getSessionUser, requireUser } from "@/lib/auth";
 import { getDb } from "@/lib/db/sqlite";
-import { generateId } from "@/lib/crypto";
 import { executeWithJudge0, outputsMatch } from "@/lib/judge0";
-import { gradeWasmSubmission, persistSubmissionAtomic } from "@/lib/grading-service";
+import { gradeWasmSubmissionStateless } from "@/lib/grading-service";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { generateId } from "@/lib/utils";
 import type { SubmissionStatus, TestCaseResult } from "@/types/codelab";
 
 export async function GET(
@@ -13,7 +12,6 @@ export async function GET(
   context: { params: Promise<{ slug: string }> }
 ) {
   const { slug } = await context.params;
-  const user = await getSessionUser();
   const db = getDb();
 
   const ex = db
@@ -32,33 +30,6 @@ export async function GET(
   const totalTestCount = (
     db.prepare("SELECT COUNT(*) as c FROM test_cases WHERE exercise_id = ?").get(ex.id) as { c: number }
   ).c;
-
-  let submissions: Array<Record<string, unknown>> = [];
-  let bookmarked = false;
-  let solved = false;
-
-  if (user) {
-    const rawSubs = db.prepare(`
-      SELECT id, language, source_code, status, passed_tests, total_tests,
-             execution_time_ms, memory_used_kb, compiler_output, stderr, stdout,
-             test_results_json, xp_awarded, created_at
-      FROM submissions
-      WHERE user_id = ? AND exercise_id = ?
-      ORDER BY created_at DESC
-      LIMIT 20
-    `).all(user.id, ex.id) as Array<Record<string, unknown> & { status: string; test_results_json: string }>;
-
-    submissions = rawSubs.map((s) => ({
-      ...s,
-      test_results: JSON.parse(s.test_results_json || "[]"),
-    }));
-    solved = rawSubs.some((s) => s.status === "Accepted");
-    bookmarked = Boolean(
-      db
-        .prepare("SELECT id FROM exercise_bookmarks WHERE user_id = ? AND exercise_id = ?")
-        .get(user.id, ex.id)
-    );
-  }
 
   return NextResponse.json({
     exercise: {
@@ -85,10 +56,7 @@ export async function GET(
       xp_reward: Number(ex.xp_reward),
       total_test_cases: totalTestCount,
       sample_tests: sampleTests,
-      solved,
-      bookmarked,
     },
-    submissions,
   });
 }
 
@@ -109,9 +77,7 @@ const wasmRunItemSchema = z.object({
 });
 
 const submitSchema = z.object({
-  action: z
-    .enum(["submit", "toggle_bookmark", "prepare_wasm_grade", "submit_wasm_results"])
-    .default("submit"),
+  action: z.enum(["submit", "prepare_wasm_grade", "submit_wasm_results"]).default("submit"),
   sourceCode: z.string().min(1).max(65536).optional(),
   language: z.enum(["cpp"]).optional().default("cpp"),
   compileFailed: z.boolean().optional().default(false),
@@ -119,13 +85,14 @@ const submitSchema = z.object({
   runs: z.array(wasmRunItemSchema).max(50).optional(),
 });
 
+/**
+ * Stateless public grading endpoint (Clang WASM verification or Judge0 execution).
+ * Hidden test cases remain strictly server-side; personal history & XP are saved client-side in localStorage.
+ */
 export async function POST(
   request: Request,
   context: { params: Promise<{ slug: string }> }
 ) {
-  const { user, errorResponse } = await requireUser();
-  if (errorResponse || !user) return errorResponse;
-
   const { slug } = await context.params;
   const body = await request.json().catch(() => null);
   const parsed = submitSchema.safeParse(body);
@@ -147,21 +114,6 @@ export async function POST(
 
   if (!ex) {
     return NextResponse.json({ error: "Không tìm thấy bài tập." }, { status: 404 });
-  }
-
-  const now = new Date().toISOString();
-
-  if (parsed.data.action === "toggle_bookmark") {
-    const existing = db
-      .prepare("SELECT id FROM exercise_bookmarks WHERE user_id = ? AND exercise_id = ?")
-      .get(user.id, ex.id) as { id: string } | undefined;
-    if (existing) {
-      db.prepare("DELETE FROM exercise_bookmarks WHERE id = ?").run(existing.id);
-      return NextResponse.json({ bookmarked: false });
-    }
-    db.prepare("INSERT INTO exercise_bookmarks (id, user_id, exercise_id, created_at) VALUES (?, ?, ?, ?)")
-      .run(generateId("ebm"), user.id, ex.id, now);
-    return NextResponse.json({ bookmarked: true });
   }
 
   const testCases = db
@@ -192,7 +144,8 @@ export async function POST(
     });
   }
 
-  const rl = checkRateLimit(`submit:${user.id}`, 15, 60_000);
+  const clientIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+  const rl = checkRateLimit(`submit:${clientIp}`, 25, 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       { error: `Bạn nộp bài quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec}s.` },
@@ -206,13 +159,9 @@ export async function POST(
   }
 
   if (parsed.data.action === "submit_wasm_results") {
-    const persisted = gradeWasmSubmission({
+    const submission = gradeWasmSubmissionStateless({
       db,
-      userId: user.id,
       exerciseId: ex.id,
-      xpReward: ex.xp_reward,
-      language: parsed.data.language,
-      sourceCode,
       compileFailed: parsed.data.compileFailed,
       compileOutput: parsed.data.compileOutput,
       runs: parsed.data.runs ?? [],
@@ -221,7 +170,7 @@ export async function POST(
     return NextResponse.json({
       configured: true,
       engine: "wasm",
-      ...persisted,
+      submission,
     });
   }
 
@@ -296,27 +245,21 @@ export async function POST(
     }
   }
 
-  const persisted = persistSubmissionAtomic({
-    db,
-    userId: user.id,
-    exerciseId: ex.id,
-    xpReward: ex.xp_reward,
-    language: parsed.data.language,
-    sourceCode,
-    overallStatus,
-    passedCount,
-    totalTests: testCases.length,
-    maxTimeMs,
-    maxMemKb,
-    compilerOutput,
-    firstStderr,
-    firstStdout,
-    testResults,
-  });
-
   return NextResponse.json({
     configured: true,
     engine: "judge0",
-    ...persisted,
+    submission: {
+      id: generateId("sub"),
+      status: overallStatus,
+      passed_tests: passedCount,
+      total_tests: testCases.length,
+      execution_time_ms: maxTimeMs,
+      memory_used_kb: maxMemKb,
+      compiler_output: compilerOutput || null,
+      stderr: firstStderr || null,
+      stdout: firstStdout || null,
+      test_results: testResults,
+      created_at: new Date().toISOString(),
+    },
   });
 }

@@ -1,39 +1,72 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { requireUser } from "@/lib/auth";
 import { getDb } from "@/lib/db/sqlite";
-import { generateId } from "@/lib/crypto";
 import { askAiCodingTutor } from "@/lib/ai-tutor";
+import {
+  MAX_AI_CODE_CHARS,
+  MAX_AI_IMAGES_PER_MESSAGE,
+  MAX_AI_MESSAGE_CHARS,
+} from "@/lib/ai-tutor-shared";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { generateId } from "@/lib/utils";
+
+const imageAttachmentSchema = z.object({
+  dataUrl: z
+    .string()
+    .max(2_200_000, "Ảnh đính kèm quá lớn (tối đa ~1.5MB sau khi nén).")
+    .regex(
+      /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/,
+      "Định dạng ảnh không hợp lệ (hỗ trợ PNG, JPG, WebP, GIF)."
+    ),
+  mimeType: z.string().min(5).max(40),
+  name: z.string().max(120).optional(),
+});
+
+const historyItemSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  content: z.string().max(60000),
+});
 
 const chatSchema = z.object({
   conversationId: z.string().nullable().optional(),
-  message: z.string().trim().min(1, "Vui lòng nhập câu hỏi").max(6000),
-  codeContext: z.string().max(25000).nullable().optional(),
-  stdin: z.string().max(10000).nullable().optional(),
-  stdout: z.string().max(20000).nullable().optional(),
-  expectedOutput: z.string().max(10000).nullable().optional(),
+  message: z
+    .string()
+    .trim()
+    .max(
+      MAX_AI_MESSAGE_CHARS,
+      `Câu hỏi tối đa ${MAX_AI_MESSAGE_CHARS.toLocaleString("vi-VN")} ký tự.`
+    )
+    .default(""),
+  history: z.array(historyItemSchema).max(40).optional().default([]),
+  codeContext: z.string().max(MAX_AI_CODE_CHARS).nullable().optional(),
+  images: z
+    .array(imageAttachmentSchema)
+    .max(MAX_AI_IMAGES_PER_MESSAGE, `Tối đa ${MAX_AI_IMAGES_PER_MESSAGE} ảnh mỗi lượt gửi.`)
+    .optional()
+    .default([]),
+  stdin: z.string().max(20000).nullable().optional(),
+  stdout: z.string().max(30000).nullable().optional(),
+  expectedOutput: z.string().max(20000).nullable().optional(),
   executionStatus: z.string().max(80).nullable().optional(),
-  compileOutput: z.string().max(20000).nullable().optional(),
-  stderr: z.string().max(10000).nullable().optional(),
-  failedTestSummary: z.string().max(4000).nullable().optional(),
-  problemStatement: z.string().max(8000).nullable().optional(),
-  problemConstraints: z.string().max(1000).nullable().optional(),
+  compileOutput: z.string().max(30000).nullable().optional(),
+  stderr: z.string().max(20000).nullable().optional(),
+  failedTestSummary: z.string().max(6000).nullable().optional(),
+  problemStatement: z.string().max(16000).nullable().optional(),
+  problemConstraints: z.string().max(2000).nullable().optional(),
   courseId: z.string().nullable().optional(),
   lessonId: z.string().nullable().optional(),
   exerciseId: z.string().nullable().optional(),
   mode: z.enum(["explain", "debug", "hint", "generate_practice", "general"]).optional().default("general"),
   preferredMode: z.enum(["auto", "gemini", "offline", "webllm"]).optional().default("auto"),
-  // Allows saving locally-generated WebLLM assistant turns into user's conversation history
-  clientGeneratedReply: z.string().max(25000).nullable().optional(),
-  clientProviderLabel: z.string().max(120).nullable().optional(),
 });
 
+/**
+ * Stateless public AI Coding Tutor endpoint (no login/session required).
+ * Conversation history is persisted client-side in localStorage and passed via `history`.
+ */
 export async function POST(request: Request) {
-  const { user, errorResponse } = await requireUser();
-  if (errorResponse || !user) return errorResponse;
-
-  const rl = checkRateLimit(`ai:${user.id}`, 30, 60_000);
+  const clientIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+  const rl = checkRateLimit(`ai:${clientIp}`, 60, 60_000);
   if (!rl.allowed) {
     return NextResponse.json(
       { error: `Bạn đang gửi yêu cầu tới Gia sư AI quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec}s.` },
@@ -50,46 +83,25 @@ export async function POST(request: Request) {
     );
   }
 
-  const db = getDb();
-  const now = new Date().toISOString();
+  const attachedImages = parsed.data.images ?? [];
+  const effectiveMessage =
+    parsed.data.message.trim() ||
+    (attachedImages.length > 0
+      ? "Hãy đọc kỹ hình ảnh tôi vừa gửi (đề bài, mã nguồn hoặc thông báo lỗi), phân tích rõ ràng và hướng dẫn chi tiết từng bước."
+      : "");
 
-  // Resolve or create conversation owned strictly by user
-  let conversationId = parsed.data.conversationId ?? null;
-  let lastInteractionId: string | null = null;
-  let courseId = parsed.data.courseId ?? null;
-  let lessonId = parsed.data.lessonId ?? null;
-  let exerciseId = parsed.data.exerciseId ?? null;
-
-  if (conversationId) {
-    const existing = db
-      .prepare("SELECT * FROM ai_conversations WHERE id = ? AND user_id = ?")
-      .get(conversationId, user.id) as
-      | {
-          id: string;
-          course_id: string | null;
-          lesson_id: string | null;
-          exercise_id: string | null;
-          last_interaction_id: string | null;
-        }
-      | undefined;
-
-    if (!existing) {
-      return NextResponse.json({ error: "Không tìm thấy cuộc trò chuyện hợp lệ." }, { status: 404 });
-    }
-    lastInteractionId = existing.last_interaction_id;
-    courseId = courseId ?? existing.course_id;
-    lessonId = lessonId ?? existing.lesson_id;
-    exerciseId = exerciseId ?? existing.exercise_id;
-  } else {
-    conversationId = generateId("conv");
-    const autoTitle = parsed.data.message.slice(0, 60) + (parsed.data.message.length > 60 ? "..." : "");
-    db.prepare(`
-      INSERT INTO ai_conversations (id, user_id, title, course_id, lesson_id, exercise_id, last_interaction_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
-    `).run(conversationId, user.id, autoTitle, courseId, lessonId, exerciseId, now, now);
+  if (!effectiveMessage) {
+    return NextResponse.json(
+      { error: "Vui lòng nhập câu hỏi hoặc đính kèm ít nhất 1 hình ảnh." },
+      { status: 400 }
+    );
   }
 
-  // Personalization + full problem statement lookup from database (never leaking solution_code!)
+  const db = getDb();
+  const now = new Date().toISOString();
+  const conversationId = parsed.data.conversationId || generateId("conv");
+
+  // Optional curriculum context lookup (never leaks solution_code)
   let courseTitle: string | null = null;
   let courseLanguage: string | null = null;
   let lessonTitle: string | null = null;
@@ -102,29 +114,16 @@ export async function POST(request: Request) {
   let sampleOutput: string | null = null;
   let problemHints: string[] | null = null;
 
-  if (!lessonId && !exerciseId) {
-    const activeLesson = db.prepare(`
-      SELECT l.id, l.course_id
-      FROM lesson_progress lp
-      JOIN lessons l ON l.id = lp.lesson_id
-      WHERE lp.user_id = ?
-      ORDER BY lp.updated_at DESC
-      LIMIT 1
-    `).get(user.id) as { id: string; course_id: string } | undefined;
-    if (activeLesson) {
-      lessonId = activeLesson.id;
-      courseId = courseId ?? activeLesson.course_id;
-    }
-  }
-
-  if (lessonId) {
-    const l = db.prepare(`
-      SELECT l.title, l.language, l.content_json, c.title as course_title, cs.sort_order as section_order
-      FROM lessons l
-      JOIN courses c ON c.id = l.course_id
-      JOIN course_sections cs ON cs.id = l.section_id
-      WHERE l.id = ? OR l.slug = ?
-    `).get(lessonId, lessonId) as
+  if (parsed.data.lessonId) {
+    const l = db
+      .prepare(`
+        SELECT l.title, l.language, l.content_json, c.title as course_title, cs.sort_order as section_order
+        FROM lessons l
+        JOIN courses c ON c.id = l.course_id
+        JOIN course_sections cs ON cs.id = l.section_id
+        WHERE l.id = ? OR l.slug = ?
+      `)
+      .get(parsed.data.lessonId, parsed.data.lessonId) as
       | { title: string; language: string; content_json: string; course_title: string; section_order: number }
       | undefined;
     if (l) {
@@ -135,7 +134,6 @@ export async function POST(request: Request) {
       try {
         const parsedContent = JSON.parse(l.content_json) as {
           practice?: {
-            title?: string;
             prompt?: string;
             sampleInput?: string;
             expectedOutput?: string;
@@ -152,8 +150,10 @@ export async function POST(request: Request) {
         // ignore malformed json
       }
     }
-  } else if (courseId) {
-    const c = db.prepare("SELECT title, language FROM courses WHERE id = ? OR slug = ?").get(courseId, courseId) as
+  } else if (parsed.data.courseId) {
+    const c = db
+      .prepare("SELECT title, language FROM courses WHERE id = ? OR slug = ?")
+      .get(parsed.data.courseId, parsed.data.courseId) as
       | { title: string; language: string }
       | undefined;
     if (c) {
@@ -162,12 +162,12 @@ export async function POST(request: Request) {
     }
   }
 
-  if (exerciseId) {
+  if (parsed.data.exerciseId) {
     const ex = db
       .prepare(
         "SELECT title, difficulty, language, description, input_format, output_format, constraints, sample_input, sample_output, hints_json FROM exercises WHERE id = ? OR slug = ?"
       )
-      .get(exerciseId, exerciseId) as
+      .get(parsed.data.exerciseId, parsed.data.exerciseId) as
       | {
           title: string;
           difficulty: string;
@@ -199,59 +199,17 @@ export async function POST(request: Request) {
     }
   }
 
-  const history = db
-    .prepare("SELECT role, content FROM ai_messages WHERE conversation_id = ? ORDER BY created_at ASC")
-    .all(conversationId) as Array<{ role: "user" | "assistant"; content: string }>;
-
-  // Save user message first
-  const userMsgId = generateId("msg");
-  db.prepare(`
-    INSERT INTO ai_messages (id, conversation_id, role, content, code_context, created_at)
-    VALUES (?, ?, 'user', ?, ?, ?)
-  `).run(userMsgId, conversationId, parsed.data.message, parsed.data.codeContext ?? null, now);
-
-  // If browser WebLLM already generated the reply locally, just persist it cleanly into conversation history
-  if (parsed.data.clientGeneratedReply?.trim()) {
-    const replyNow = new Date().toISOString();
-    const assistantMsgId = generateId("msg");
-    db.prepare(`
-      INSERT INTO ai_messages (id, conversation_id, role, content, code_context, created_at)
-      VALUES (?, ?, 'assistant', ?, NULL, ?)
-    `).run(assistantMsgId, conversationId, parsed.data.clientGeneratedReply.trim(), replyNow);
-
-    db.prepare("UPDATE ai_conversations SET updated_at = ? WHERE id = ?").run(replyNow, conversationId);
-
-    return NextResponse.json({
-      configured: true,
-      conversationId,
-      providerMode: "webllm",
-      provider: parsed.data.clientProviderLabel || "WebLLM (Trong trình duyệt)",
-      fallbackUsed: false,
-      fallbackReason: null,
-      userMessage: {
-        id: userMsgId,
-        conversation_id: conversationId,
-        role: "user",
-        content: parsed.data.message,
-        code_context: parsed.data.codeContext ?? null,
-        created_at: now,
-      },
-      assistantMessage: {
-        id: assistantMsgId,
-        conversation_id: conversationId,
-        role: "assistant",
-        content: parsed.data.clientGeneratedReply.trim(),
-        code_context: null,
-        created_at: replyNow,
-      },
-    });
-  }
+  const customApiKey = request.headers.get("x-codelab-ai-key")?.trim() || null;
+  const rawCustomProvider = request.headers.get("x-codelab-ai-provider")?.trim().toLowerCase();
+  const customProvider: "gemini" | "groq" | null =
+    rawCustomProvider === "groq" ? "groq" : rawCustomProvider === "gemini" ? "gemini" : null;
 
   const aiResult = await askAiCodingTutor({
-    message: parsed.data.message,
-    history,
-    previousInteractionId: lastInteractionId,
+    message: effectiveMessage,
+    history: parsed.data.history,
     preferredMode: parsed.data.preferredMode,
+    customApiKey,
+    customProvider,
     context: {
       courseTitle,
       courseLanguage,
@@ -265,6 +223,7 @@ export async function POST(request: Request) {
       sampleOutput,
       problemHints,
       codeContext: parsed.data.codeContext ?? null,
+      images: attachedImages.length > 0 ? attachedImages : null,
       stdin: parsed.data.stdin ?? null,
       stdout: parsed.data.stdout ?? null,
       expectedOutput: parsed.data.expectedOutput ?? sampleOutput ?? null,
@@ -277,17 +236,6 @@ export async function POST(request: Request) {
   });
 
   const replyNow = new Date().toISOString();
-  const assistantMsgId = generateId("msg");
-  db.prepare(`
-    INSERT INTO ai_messages (id, conversation_id, role, content, code_context, created_at)
-    VALUES (?, ?, 'assistant', ?, NULL, ?)
-  `).run(assistantMsgId, conversationId, aiResult.reply, replyNow);
-
-  db.prepare(`
-    UPDATE ai_conversations
-    SET last_interaction_id = COALESCE(?, last_interaction_id), updated_at = ?
-    WHERE id = ?
-  `).run(aiResult.interactionId ?? null, replyNow, conversationId);
 
   return NextResponse.json({
     configured: aiResult.configured,
@@ -299,19 +247,21 @@ export async function POST(request: Request) {
     fallbackErrorCode: aiResult.fallbackErrorCode ?? null,
     setupGuide: aiResult.setupGuide,
     userMessage: {
-      id: userMsgId,
+      id: generateId("msg"),
       conversation_id: conversationId,
-      role: "user",
-      content: parsed.data.message,
+      role: "user" as const,
+      content: effectiveMessage,
       code_context: parsed.data.codeContext ?? null,
+      images: attachedImages,
       created_at: now,
     },
     assistantMessage: {
-      id: assistantMsgId,
+      id: generateId("msg"),
       conversation_id: conversationId,
-      role: "assistant",
+      role: "assistant" as const,
       content: aiResult.reply,
       code_context: null,
+      images: [],
       created_at: replyNow,
     },
   });

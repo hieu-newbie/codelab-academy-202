@@ -4,6 +4,7 @@ import {
   buildTutorUserPrompt,
   getAiTutorSetupGuide,
   type AiFallbackErrorCode,
+  type AiImageAttachment,
   type AiModePreference,
   type TutorContext,
   type TutorHistoryMessage,
@@ -81,26 +82,44 @@ export function classifyAiApiError(err: unknown): ClassifiedAiError {
   };
 }
 
+function extractBase64Payload(dataUrl: string): string {
+  const idx = dataUrl.indexOf("base64,");
+  return idx >= 0 ? dataUrl.slice(idx + 7) : dataUrl;
+}
+
 export interface GeminiClientLike {
   generate: (params: {
     apiKey: string;
     model: string;
     systemInstruction: string;
     input: string;
+    images?: AiImageAttachment[];
     previousInteractionId?: string | null;
     timeoutMs: number;
   }) => Promise<{ text: string; interactionId: string | null }>;
 }
 
 const defaultGeminiRunner: GeminiClientLike = {
-  async generate({ apiKey, model, systemInstruction, input, previousInteractionId, timeoutMs }) {
+  async generate({ apiKey, model, systemInstruction, input, images, previousInteractionId, timeoutMs }) {
     const ai = new GoogleGenAI({ apiKey });
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
+      const multimodalInput =
+        images && images.length > 0
+          ? [
+              { type: "text" as const, text: input },
+              ...images.map((img) => ({
+                type: "image" as const,
+                data: extractBase64Payload(img.dataUrl),
+                mime_type: img.mimeType,
+              })),
+            ]
+          : input;
+
       const callPromise = ai.interactions.create({
         model,
         system_instruction: systemInstruction,
-        input,
+        input: multimodalInput,
         ...(previousInteractionId ? { previous_interaction_id: previousInteractionId } : {}),
       });
       const timeoutPromise = new Promise<never>((_, reject) => {
@@ -127,12 +146,24 @@ export async function askAiCodingTutor(params: {
   context: TutorContext;
   previousInteractionId?: string | null;
   preferredMode?: AiModePreference;
+  customApiKey?: string | null;
+  customProvider?: "gemini" | "groq" | null;
   geminiRunner?: GeminiClientLike;
 }): Promise<TutorReplyResult> {
   const preferredMode = params.preferredMode ?? "auto";
-  const geminiKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim();
-  const compatUrl = process.env.AI_COMPATIBLE_API_URL?.trim();
-  const compatKey = process.env.AI_COMPATIBLE_API_KEY?.trim();
+  const serverGeminiKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim();
+  const rawUserKey = params.customApiKey?.trim() || "";
+  const userProvider: "gemini" | "groq" | null = rawUserKey
+    ? params.customProvider ?? (rawUserKey.startsWith("gsk_") ? "groq" : "gemini")
+    : null;
+
+  const geminiKey =
+    serverGeminiKey || (userProvider === "gemini" && rawUserKey ? rawUserKey : "");
+  const groqKey = userProvider === "groq" && rawUserKey ? rawUserKey : "";
+  const compatUrl =
+    process.env.AI_COMPATIBLE_API_URL?.trim() ||
+    (groqKey ? "https://api.groq.com/openai/v1/chat/completions" : "");
+  const compatKey = process.env.AI_COMPATIBLE_API_KEY?.trim() || groqKey;
 
   // Explicit offline mode requested by user -> skip external API calls immediately
   if (preferredMode === "offline") {
@@ -152,7 +183,9 @@ export async function askAiCodingTutor(params: {
   const systemInstruction = buildTutorSystemInstruction(params.context);
   const userPrompt = buildTutorUserPrompt(params.message, params.context);
 
-  // Priority (a): Google Gemini API strictly on server (GEMINI_API_KEY in .env.local)
+  const attachedImages = params.context.images ?? [];
+
+  // Priority (a): Google Gemini API strictly on server (env GEMINI_API_KEY or user-supplied Gemini key)
   if (geminiKey) {
     const model = process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen";
     const runner = params.geminiRunner ?? defaultGeminiRunner;
@@ -172,14 +205,15 @@ export async function askAiCodingTutor(params: {
         model,
         systemInstruction,
         input: fullInput,
+        images: attachedImages.length > 0 ? attachedImages : undefined,
         previousInteractionId: params.previousInteractionId,
-        timeoutMs: 22_000,
+        timeoutMs: 28_000,
       });
 
       return {
         configured: true,
         providerMode: "gemini",
-        provider: `Google Gemini (${model})`,
+        provider: attachedImages.length > 0 ? `Google Gemini Vision (${model})` : `Google Gemini (${model})`,
         reply: result.text,
         interactionId: result.interactionId,
         fallbackUsed: false,
@@ -203,18 +237,35 @@ export async function askAiCodingTutor(params: {
     }
   }
 
-  // Optional secondary server API if explicitly configured
+  // Optional secondary server API (env AI_COMPATIBLE_API_* or user-supplied free Groq API key)
   if (compatUrl && compatKey) {
-    const model = process.env.AI_COMPATIBLE_MODEL?.trim() || "gpt-4o-mini";
+    const isGroq = compatUrl.includes("groq.com");
+    const hasImages = attachedImages.length > 0;
+    const model = isGroq
+      ? hasImages
+        ? "meta-llama/llama-4-scout-17b-16e-instruct"
+        : "llama-3.3-70b-versatile"
+      : process.env.AI_COMPATIBLE_MODEL?.trim() || "gpt-4o-mini";
+
+    const userContent = hasImages
+      ? [
+          { type: "text", text: userPrompt },
+          ...attachedImages.map((img) => ({
+            type: "image_url",
+            image_url: { url: img.dataUrl },
+          })),
+        ]
+      : userPrompt;
+
     const messages = [
       { role: "system", content: systemInstruction },
       ...params.history.slice(-10).map((m) => ({ role: m.role, content: m.content })),
-      { role: "user", content: userPrompt },
+      { role: "user", content: userContent },
     ];
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 22_000);
+      const timeout = setTimeout(() => controller.abort(), 28_000);
       const res = await fetch(compatUrl, {
         method: "POST",
         headers: {
@@ -242,7 +293,11 @@ export async function askAiCodingTutor(params: {
       return {
         configured: true,
         providerMode: "gemini",
-        provider: `AI API (${model})`,
+        provider: isGroq
+          ? hasImages
+            ? `Groq Vision (${model})`
+            : `Groq AI (${model})`
+          : `AI API (${model})`,
         reply,
         interactionId: null,
         fallbackUsed: false,
@@ -269,7 +324,11 @@ export async function askAiCodingTutor(params: {
     configured: false,
     providerMode: "offline",
     provider: "Gợi ý thông minh Offline",
-    reply: generateOfflineTutorReply({ message: params.message, context: params.context }),
+    reply: generateOfflineTutorReply({
+      message: params.message,
+      history: params.history,
+      context: params.context,
+    }),
     interactionId: null,
     fallbackUsed: false,
     fallbackReason: null,

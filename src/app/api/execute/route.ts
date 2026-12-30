@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getSessionUser } from "@/lib/auth";
 import { executeWithJudge0 } from "@/lib/judge0";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -12,9 +11,8 @@ const executeSchema = z.object({
 
 export async function POST(request: Request) {
   try {
-    const user = await getSessionUser();
-    const rateKey = user ? `exec:${user.id}` : `exec:${request.headers.get("x-forwarded-for") || "anon"}`;
-    const rl = checkRateLimit(rateKey, 20, 60_000);
+    const clientIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+    const rl = checkRateLimit(`exec:${clientIp}`, 30, 60_000);
     if (!rl.allowed) {
       return NextResponse.json(
         { error: `Bạn đang chạy code quá nhanh. Vui lòng chờ ${rl.retryAfterSec}s.` },

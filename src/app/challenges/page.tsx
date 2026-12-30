@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -12,6 +12,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
+import { useLocalProgress } from "@/components/providers";
 import {
   Badge,
   Card,
@@ -36,7 +37,8 @@ interface ExerciseItem {
 }
 
 export default function ChallengesPage() {
-  const [exercises, setExercises] = useState<ExerciseItem[]>([]);
+  const { progress } = useLocalProgress();
+  const [rawExercises, setRawExercises] = useState<ExerciseItem[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -55,7 +57,7 @@ export default function ChallengesPage() {
       const res = await fetch(`/api/exercises?${params.toString()}`, { cache: "no-store" });
       if (!res.ok) throw new Error("Không thể tải danh sách bài tập.");
       const data = await res.json();
-      setExercises(data.exercises || []);
+      setRawExercises(data.exercises || []);
       setCategories(data.categories || []);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Lỗi tải bài tập.");
@@ -65,9 +67,30 @@ export default function ChallengesPage() {
   }, [category, difficulty, search]);
 
   useEffect(() => {
-    const t = setTimeout(loadExercises, 150);
+    const t = setTimeout(() => {
+      void loadExercises();
+    }, 150);
     return () => clearTimeout(t);
   }, [loadExercises]);
+
+  const exercises = useMemo(() => {
+    const solvedSet = new Set(
+      progress.submissions.filter((s) => s.status === "Accepted").map((s) => s.exercise_id)
+    );
+    const attemptsMap = new Map<string, number>();
+    for (const s of progress.submissions) {
+      if (s.status !== "Not Configured") {
+        attemptsMap.set(s.exercise_id, (attemptsMap.get(s.exercise_id) ?? 0) + 1);
+      }
+    }
+    const bookmarkSet = new Set(progress.exerciseBookmarks);
+    return rawExercises.map((e) => ({
+      ...e,
+      solved: solvedSet.has(e.id),
+      attempts_count: attemptsMap.get(e.id) ?? 0,
+      bookmarked: bookmarkSet.has(e.id),
+    }));
+  }, [rawExercises, progress]);
 
   const solvedCount = exercises.filter((e) => e.solved).length;
 
@@ -108,14 +131,14 @@ export default function ChallengesPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Tìm theo mã bài (CL-001), tên bài hoặc chủ đề..."
-              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 py-2 text-xs outline-none focus:border-blue-500"
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 py-2 text-base sm:text-xs outline-none focus:border-blue-500"
             />
           </div>
 
           <select
             value={category}
             onChange={(e) => setCategory(e.target.value)}
-            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold outline-none focus:border-blue-500"
+            className="w-full sm:w-auto rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold outline-none focus:border-blue-500"
           >
             <option value="all">Tất cả chủ đề</option>
             {categories.map((cat) => (

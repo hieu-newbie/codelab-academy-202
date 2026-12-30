@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useCallback, useEffect, useRef, useState } from "react";
+import React, { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -13,7 +13,6 @@ import {
   Circle,
   Code2,
   Eye,
-  Flag,
   GripVertical,
   HelpCircle,
   Info,
@@ -26,7 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
-import { useAuth, useToast } from "@/components/providers";
+import { useLocalProgress, useToast } from "@/components/providers";
 import {
   CodePlayground,
   type AiErrorContext,
@@ -59,7 +58,15 @@ export default function InteractiveLessonPage({
   params: Promise<{ slug: string; lessonSlug: string }>;
 }) {
   const { slug, lessonSlug } = use(params);
-  const { user, refreshUser } = useAuth();
+  const {
+    progress,
+    hydrated,
+    saveLessonCode,
+    recordLessonHeartbeat,
+    markLessonCheckpoint,
+    completeLesson,
+    toggleLessonBookmark,
+  } = useLocalProgress();
   const { toast } = useToast();
 
   const [data, setData] = useState<LessonApiResponse | null>(null);
@@ -70,9 +77,6 @@ export default function InteractiveLessonPage({
   const [code, setCode] = useState("");
   const [stdin, setStdin] = useState("");
   const [saving, setSaving] = useState(false);
-  const [completing, setCompleting] = useState(false);
-  const [bookmarked, setBookmarked] = useState(false);
-  const [lessonStatus, setLessonStatus] = useState<string>("not_started");
 
   // Hints & Solution disclosure (never spoilers by default!)
   const [revealedHints, setRevealedHints] = useState(0);
@@ -86,15 +90,14 @@ export default function InteractiveLessonPage({
   } | null>(null);
   const [checkingQuiz, setCheckingQuiz] = useState(false);
 
-  // Drawers & Modals
+  // Drawers
   const [syllabusOpen, setSyllabusOpen] = useState(false);
+  const [mobilePane, setMobilePane] = useState<"lesson" | "editor">("lesson");
   const [aiOpen, setAiOpen] = useState(false);
   const [errorContext, setErrorContext] = useState<AiErrorContext | null>(null);
   const [executionContext, setExecutionContext] = useState<AiExecutionContext | null>(null);
-  const [bugModalOpen, setBugModalOpen] = useState(false);
   const lessonStorageKey = `codelab:code:lesson:${lessonSlug}`;
-  const [bugDesc, setBugDesc] = useState("");
-  const [submittingBug, setSubmittingBug] = useState(false);
+  const codeInitializedRef = useRef<string | null>(null);
 
   // Desktop Horizontal Split-Pane Resizing
   const [leftRatio, setLeftRatio] = useState(48);
@@ -113,44 +116,67 @@ export default function InteractiveLessonPage({
       }
       const json = (await res.json()) as LessonApiResponse;
       setData(json);
-      let localDraft: string | null = null;
-      try {
-        localDraft = localStorage.getItem(lessonStorageKey);
-      } catch {
-        // ignore
-      }
-      setCode(localDraft ?? json.lesson.saved_code ?? json.lesson.content.practice.starterCode);
       setStdin(json.lesson.content.practice.sampleInput ?? "");
-      setBookmarked(Boolean(json.lesson.bookmarked));
-      setLessonStatus(json.lesson.status ?? "not_started");
       setRevealedHints(0);
       setShowSolution(false);
       setSelectedOption(null);
       setCheckpointResult(null);
+      codeInitializedRef.current = null;
     } catch {
       setError("Lỗi tải bài học.");
     } finally {
       setLoading(false);
     }
-  }, [lessonSlug, lessonStorageKey]);
+  }, [lessonSlug]);
 
   useEffect(() => {
-    const t = setTimeout(() => loadLesson(), 0);
+    const t = setTimeout(() => {
+      void loadLesson();
+    }, 0);
     return () => clearTimeout(t);
   }, [loadLesson]);
 
-  // Study time heartbeat every 60s for logged-in users
+  // Restore saved code from localStorage once both lesson and localStorage progress are hydrated
   useEffect(() => {
-    if (!user || !data) return;
+    if (!hydrated || !data) return;
+    if (codeInitializedRef.current === data.lesson.id) return;
+    codeInitializedRef.current = data.lesson.id;
+    let localDraft: string | null = null;
+    try {
+      localDraft = localStorage.getItem(lessonStorageKey);
+    } catch {
+      // ignore
+    }
+    const savedInStore = progress.lessonProgress[data.lesson.id]?.savedCode ?? null;
+    const initialCode = savedInStore ?? localDraft ?? data.lesson.content.practice.starterCode;
+    const frame = requestAnimationFrame(() => setCode(initialCode));
+    return () => cancelAnimationFrame(frame);
+  }, [hydrated, data, lessonStorageKey, progress.lessonProgress]);
+
+  const lessonMeta = useMemo(() => {
+    if (!data) return null;
+    return {
+      lessonId: data.lesson.id,
+      lessonSlug: data.lesson.slug,
+      lessonTitle: data.lesson.title,
+      courseId: data.lesson.course_id,
+      courseSlug: slug,
+      courseTitle: data.lesson.course_title,
+      language: data.lesson.language,
+      xpReward: data.lesson.xp_reward,
+      estimatedMinutes: data.lesson.estimated_minutes,
+      courseTotalLessons: data.navigation.syllabus.length,
+    };
+  }, [data, slug]);
+
+  // Study time heartbeat every 60s (saved directly in localStorage)
+  useEffect(() => {
+    if (!hydrated || !lessonMeta) return;
     const timer = setInterval(() => {
-      fetch(`/api/lessons/${lessonSlug}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "heartbeat", secondsDelta: 60 }),
-      }).catch(() => {});
+      recordLessonHeartbeat(lessonMeta, 60);
     }, 60_000);
     return () => clearInterval(timer);
-  }, [user, data, lessonSlug]);
+  }, [hydrated, lessonMeta, recordLessonHeartbeat]);
 
   // Horizontal split drag handler
   useEffect(() => {
@@ -172,140 +198,72 @@ export default function InteractiveLessonPage({
     };
   }, []);
 
-  const handleSaveCode = async () => {
-    if (!user) {
-      toast({ title: "Hãy đăng nhập để lưu code cá nhân", variant: "info" });
-      return;
-    }
+  const handleSaveCode = () => {
+    if (!lessonMeta) return;
     setSaving(true);
     try {
-      const res = await fetch(`/api/lessons/${lessonSlug}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "save_code", code }),
-      });
-      if (res.ok) {
-        toast({ title: "Đã lưu mã nguồn của bạn!", variant: "success" });
+      saveLessonCode(lessonMeta, code);
+      try {
+        localStorage.setItem(lessonStorageKey, code);
+      } catch {
+        // ignore
       }
+      toast({ title: "Đã lưu mã nguồn vào trình duyệt!", variant: "success" });
     } finally {
       setSaving(false);
     }
   };
 
-  const handleToggleBookmark = async () => {
-    if (!user) {
-      toast({ title: "Đăng nhập để đánh dấu bài học yêu thích", variant: "info" });
-      return;
-    }
-    const res = await fetch(`/api/lessons/${lessonSlug}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "toggle_bookmark" }),
+  const handleToggleBookmark = () => {
+    if (!data) return;
+    const nextBookmarked = toggleLessonBookmark(data.lesson.id);
+    toast({
+      title: nextBookmarked ? "Đã lưu vào bài học yêu thích" : "Đã bỏ khỏi danh sách yêu thích",
+      variant: "info",
     });
-    if (res.ok) {
-      const j = await res.json();
-      setBookmarked(j.bookmarked);
-      toast({
-        title: j.bookmarked ? "Đã lưu vào bài học yêu thích" : "Đã bỏ khỏi danh sách yêu thích",
-        variant: "info",
-      });
-    }
   };
 
   const handleVerifyCheckpoint = async () => {
-    if (selectedOption === null || !data) return;
+    if (selectedOption === null || !data || !lessonMeta) return;
     setCheckingQuiz(true);
     try {
-      if (user) {
-        const res = await fetch(`/api/lessons/${lessonSlug}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "checkpoint", selectedIndex: selectedOption }),
-        });
-        const j = await res.json();
-        setCheckpointResult({ correct: j.correct, explanation: j.explanation });
-      } else {
-        const q = data.lesson.content.checkpointQuiz;
-        setCheckpointResult({
-          correct: selectedOption === q.correctIndex,
-          explanation: q.explanation,
-        });
+      const res = await fetch(`/api/lessons/${lessonSlug}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "checkpoint", selectedIndex: selectedOption }),
+      });
+      const j = await res.json();
+      setCheckpointResult({ correct: Boolean(j.correct), explanation: j.explanation || "" });
+      if (j.correct) {
+        markLessonCheckpoint(lessonMeta);
       }
     } finally {
       setCheckingQuiz(false);
     }
   };
 
-  const handleCompleteLesson = async () => {
-    if (!user) {
+  const handleCompleteLesson = () => {
+    if (!lessonMeta) return;
+    const { xpGranted, newlyUnlocked } = completeLesson(lessonMeta);
+    toast({
+      title:
+        xpGranted > 0
+          ? `Hoàn thành bài học! +${xpGranted} XP`
+          : "Đã ghi nhận hoàn thành bài học!",
+      description: "Tiến độ khóa học và chuỗi Streak của bạn đã được lưu cục bộ.",
+      variant: "success",
+    });
+    for (const ach of newlyUnlocked) {
       toast({
-        title: "Đăng nhập để lưu tiến độ & nhận XP",
-        description: "Hệ thống chỉ cộng XP khi xác thực tài khoản trên backend.",
-        variant: "info",
+        title: `Mở khóa huy hiệu: ${ach.title}!`,
+        description: `${ach.description} (+${ach.xp_bonus} XP thưởng)`,
+        variant: "achievement",
       });
-      return;
-    }
-    setCompleting(true);
-    try {
-      const res = await fetch(`/api/lessons/${lessonSlug}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "complete" }),
-      });
-      const j = await res.json();
-      if (res.ok) {
-        setLessonStatus("completed");
-        await refreshUser();
-        toast({
-          title:
-            j.xp_granted > 0
-              ? `Hoàn thành bài học! +${j.xp_granted} XP`
-              : "Đã ghi nhận hoàn thành bài học!",
-          description: "Tiến độ khóa học và chuỗi Streak của bạn đã được cập nhật.",
-          variant: "success",
-        });
-        if (Array.isArray(j.newly_unlocked_achievements)) {
-          for (const ach of j.newly_unlocked_achievements) {
-            toast({
-              title: `Mở khóa huy hiệu: ${ach.title}!`,
-              description: `${ach.description} (+${ach.xp_bonus} XP thưởng)`,
-              variant: "achievement",
-            });
-          }
-        }
-      }
-    } finally {
-      setCompleting(false);
     }
   };
 
-  const handleSubmitBug = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!data || !user) return;
-    setSubmittingBug(true);
-    try {
-      const res = await fetch("/api/bug-reports", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target_type: "lesson",
-          target_id: data.lesson.id,
-          target_title: data.lesson.title,
-          description: bugDesc,
-        }),
-      });
-      const j = await res.json();
-      if (res.ok) {
-        toast({ title: "Đã gửi báo lỗi", description: j.message, variant: "success" });
-        setBugDesc("");
-        setBugModalOpen(false);
-      } else {
-        toast({ title: j.error || "Không thể gửi báo lỗi", variant: "error" });
-      }
-    } finally {
-      setSubmittingBug(false);
-    }
-  };
+  const lessonStatus = data ? progress.lessonProgress[data.lesson.id]?.status ?? "not_started" : "not_started";
+  const bookmarked = data ? progress.lessonBookmarks.includes(data.lesson.id) : false;
 
   if (loading) {
     return (
@@ -329,13 +287,14 @@ export default function InteractiveLessonPage({
   return (
     <AppShell fullBleed>
       {/* Lesson Workspace Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1424] px-3 sm:px-4 py-2">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1424] px-2.5 sm:px-4 py-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <button
+            type="button"
             onClick={() => setSyllabusOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold hover:border-blue-500/40 cursor-pointer shrink-0"
           >
-            <List className="h-3.5 w-3.5 text-blue-500" /> Mục lục
+            <List className="h-3.5 w-3.5 text-blue-500" /> <span className="hidden sm:inline">Mục lục</span>
           </button>
           <Link
             href={`/courses/${slug}`}
@@ -349,8 +308,9 @@ export default function InteractiveLessonPage({
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
+            type="button"
             onClick={handleToggleBookmark}
             className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border cursor-pointer transition-colors ${
               bookmarked
@@ -361,15 +321,6 @@ export default function InteractiveLessonPage({
           >
             <Bookmark className={`h-4 w-4 ${bookmarked ? "fill-current" : ""}`} />
           </button>
-          {user && (
-            <button
-              onClick={() => setBugModalOpen(true)}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 text-slate-400 hover:text-rose-500 cursor-pointer"
-              title="Báo lỗi nội dung bài học"
-            >
-              <Flag className="h-3.5 w-3.5" />
-            </button>
-          )}
           <div className="flex items-center gap-1">
             {navigation.prev && (
               <Link href={`/courses/${slug}/lessons/${navigation.prev.slug}`}>
@@ -389,14 +340,44 @@ export default function InteractiveLessonPage({
         </div>
       </div>
 
+      {/* Mobile Tab Switcher: 9-Step Lesson vs Interactive Code Editor */}
+      <div className="lg:hidden grid grid-cols-2 gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/80 p-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => setMobilePane("lesson")}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition-colors cursor-pointer ${
+            mobilePane === "lesson"
+              ? "bg-blue-600 text-white shadow-xs"
+              : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800"
+          }`}
+        >
+          <BookOpen className="h-3.5 w-3.5" /> Bài học (9 bước)
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane("editor")}
+          className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-bold transition-colors cursor-pointer ${
+            mobilePane === "editor"
+              ? "bg-blue-600 text-white shadow-xs"
+              : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800"
+          }`}
+        >
+          <Code2 className="h-3.5 w-3.5" /> Thực hành Code
+        </button>
+      </div>
+
       {/* Main Split-Pane Desktop Workspace */}
       <div
         ref={splitContainerRef}
         style={{ "--split-left": `${leftRatio}%` } as React.CSSProperties}
-        className="flex flex-1 flex-col lg:grid lg:grid-cols-[var(--split-left)_10px_1fr] min-h-0 overflow-y-auto lg:overflow-hidden"
+        className="flex flex-1 flex-col lg:grid lg:grid-cols-[var(--split-left)_10px_1fr] min-h-0 overflow-hidden"
       >
         {/* LEFT PANE: 9-Step Interactive Lesson Content */}
-        <div className="lg:h-full lg:min-h-0 overflow-y-auto border-b lg:border-b-0 border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b1120] p-5 sm:p-7 space-y-8">
+        <div
+          className={`${
+            mobilePane === "lesson" ? "flex-1 min-h-0 block" : "hidden"
+          } lg:block lg:h-full lg:min-h-0 overflow-y-auto border-b lg:border-b-0 border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b1120] p-4 sm:p-7 space-y-8`}
+        >
           {/* Step 1: Intro & Objectives */}
           <section className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
@@ -655,6 +636,7 @@ export default function InteractiveLessonPage({
                 onClick={() => {
                   setCode(c.practice.starterCode);
                   setStdin(c.practice.sampleInput ?? "");
+                  setMobilePane("editor");
                   toast({ title: "Đã nạp khung bài tập vào Editor", variant: "info" });
                 }}
               >
@@ -721,6 +703,7 @@ export default function InteractiveLessonPage({
                   <button
                     onClick={() => {
                       setCode(c.practice.solutionCode);
+                      setMobilePane("editor");
                       toast({ title: "Đã nạp đáp án tham khảo vào Editor", variant: "info" });
                     }}
                     className="text-blue-400 hover:underline cursor-pointer"
@@ -811,7 +794,6 @@ export default function InteractiveLessonPage({
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-emerald-500/20">
               <Button
                 variant={lessonStatus === "completed" ? "secondary" : "success"}
-                loading={completing}
                 onClick={handleCompleteLesson}
               >
                 <CheckCircle2 className="h-4 w-4" />
@@ -843,7 +825,11 @@ export default function InteractiveLessonPage({
         </div>
 
         {/* RIGHT PANE: Monaco Code Editor & Execution Sandbox */}
-        <div className="h-[620px] lg:h-full lg:min-h-0 min-w-0 overflow-hidden">
+        <div
+          className={`${
+            mobilePane === "editor" ? "flex flex-1 min-h-0 flex-col" : "hidden"
+          } lg:flex lg:h-full lg:min-h-0 lg:flex-col min-w-0 overflow-hidden`}
+        >
           <CodePlayground
             code={code}
             onChange={setCode}
@@ -879,6 +865,7 @@ export default function InteractiveLessonPage({
             <div className="flex-1 overflow-y-auto p-3 space-y-1">
               {navigation.syllabus.map((item) => {
                 const isCurrent = item.slug === lesson.slug;
+                const itemStatus = progress.lessonProgress[item.id]?.status ?? item.status;
                 return (
                   <Link
                     key={item.id}
@@ -890,7 +877,7 @@ export default function InteractiveLessonPage({
                         : "hover:bg-slate-100 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-300"
                     }`}
                   >
-                    {item.status === "completed" ? (
+                    {itemStatus === "completed" ? (
                       <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0 mt-0.5" />
                     ) : (
                       <Circle className="h-4 w-4 text-slate-400 shrink-0 mt-0.5" />
@@ -926,45 +913,6 @@ export default function InteractiveLessonPage({
         executionContext={executionContext}
         errorContext={errorContext}
       />
-
-      {/* Bug Report Modal */}
-      {bugModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-slate-950/60" onClick={() => setBugModalOpen(false)} />
-          <Card className="relative z-10 w-full max-w-md p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold flex items-center gap-2">
-                <Flag className="h-4 w-4 text-rose-500" /> Báo lỗi nội dung bài học
-              </h3>
-              <button onClick={() => setBugModalOpen(false)} className="cursor-pointer">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleSubmitBug} className="space-y-3">
-              <p className="text-xs text-slate-500">
-                Bài học: <strong>{lesson.title}</strong>
-              </p>
-              <textarea
-                required
-                minLength={10}
-                rows={4}
-                value={bugDesc}
-                onChange={(e) => setBugDesc(e.target.value)}
-                placeholder="Mô tả lỗi chính tả, ví dụ code hoặc đề xuất cải thiện..."
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 text-sm outline-none focus:border-blue-500"
-              />
-              <div className="flex justify-end gap-2">
-                <Button type="button" variant="ghost" size="sm" onClick={() => setBugModalOpen(false)}>
-                  Hủy
-                </Button>
-                <Button type="submit" size="sm" loading={submittingBug}>
-                  Gửi báo lỗi
-                </Button>
-              </div>
-            </form>
-          </Card>
-        </div>
-      )}
     </AppShell>
   );
 }

@@ -1,9 +1,7 @@
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/auth";
 import { getDb } from "@/lib/db/sqlite";
 
 export async function GET() {
-  const user = await getSessionUser();
   const db = getDb();
 
   const rows = db.prepare(`
@@ -15,41 +13,35 @@ export async function GET() {
     ORDER BY c.sort_order ASC
   `).all() as Array<Record<string, unknown> & { id: string; learning_outcomes_json: string; lesson_count: number }>;
 
-  const courses = rows.map((c) => {
-    let completedLessons = 0;
-    let enrolled = false;
-    if (user) {
-      const done = db
-        .prepare("SELECT COUNT(*) as cnt FROM lesson_progress WHERE user_id = ? AND course_id = ? AND status = 'completed'")
-        .get(user.id, c.id) as { cnt: number };
-      completedLessons = done.cnt;
-      const enr = db
-        .prepare("SELECT id FROM course_enrollments WHERE user_id = ? AND course_id = ?")
-        .get(user.id, c.id);
-      enrolled = Boolean(enr);
-    }
-    return {
-      id: c.id,
-      slug: c.slug,
-      title: c.title,
-      subtitle: c.subtitle,
-      language: c.language,
-      description: c.description,
-      target_audience: c.target_audience,
-      learning_outcomes: JSON.parse(c.learning_outcomes_json || "[]"),
-      difficulty: c.difficulty,
-      estimated_hours: Number(c.estimated_hours),
-      icon: c.icon,
-      accent_color: c.accent_color,
-      is_published: Boolean(c.is_published),
-      sort_order: Number(c.sort_order),
-      section_count: Number(c.section_count),
-      lesson_count: Number(c.lesson_count),
-      completed_lessons: completedLessons,
-      progress_percent: c.lesson_count > 0 ? Math.round((completedLessons / c.lesson_count) * 100) : 0,
-      enrolled,
-    };
-  });
+  const lessons = db.prepare(`
+    SELECT l.id, l.slug, l.title, l.course_id, c.slug as course_slug, c.title as course_title,
+           cs.title as section_title, l.estimated_minutes, l.xp_reward, l.language,
+           c.sort_order as course_sort, cs.sort_order as section_sort, l.sort_order as lesson_sort
+    FROM lessons l
+    JOIN courses c ON c.id = l.course_id
+    JOIN course_sections cs ON cs.id = l.section_id
+    WHERE c.is_published = 1
+    ORDER BY c.sort_order ASC, cs.sort_order ASC, l.sort_order ASC
+  `).all();
 
-  return NextResponse.json({ courses });
+  const courses = rows.map((c) => ({
+    id: c.id,
+    slug: c.slug,
+    title: c.title,
+    subtitle: c.subtitle,
+    language: c.language,
+    description: c.description,
+    target_audience: c.target_audience,
+    learning_outcomes: JSON.parse(c.learning_outcomes_json || "[]"),
+    difficulty: c.difficulty,
+    estimated_hours: Number(c.estimated_hours),
+    icon: c.icon,
+    accent_color: c.accent_color,
+    is_published: Boolean(c.is_published),
+    sort_order: Number(c.sort_order),
+    section_count: Number(c.section_count),
+    lesson_count: Number(c.lesson_count),
+  }));
+
+  return NextResponse.json({ courses, lessons });
 }

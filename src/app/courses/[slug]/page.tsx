@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useCallback, useEffect, useState } from "react";
+import React, { use, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -19,7 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
-import { useAuth, useToast } from "@/components/providers";
+import { useLocalProgress, useToast } from "@/components/providers";
 import {
   Badge,
   Button,
@@ -52,12 +52,11 @@ export default function CourseDetailPage({
 }) {
   const { slug } = use(params);
   const router = useRouter();
-  const { user } = useAuth();
+  const { progress, enrollCourse } = useLocalProgress();
   const { toast } = useToast();
 
   const [data, setData] = useState<CourseDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [enrolling, setEnrolling] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadCourse = useCallback(async () => {
@@ -79,26 +78,47 @@ export default function CourseDetailPage({
   }, [slug]);
 
   useEffect(() => {
-    const t = setTimeout(() => loadCourse(), 0);
+    const t = setTimeout(() => {
+      void loadCourse();
+    }, 0);
     return () => clearTimeout(t);
   }, [loadCourse]);
 
-  const firstUnfinishedLesson = data?.sections
+  const enriched = useMemo(() => {
+    if (!data) return null;
+    const bookmarkSet = new Set(progress.lessonBookmarks);
+    const sections = data.sections.map((sec) => ({
+      ...sec,
+      lessons: (sec.lessons ?? []).map((l) => ({
+        ...l,
+        status: progress.lessonProgress[l.id]?.status ?? "not_started",
+        bookmarked: bookmarkSet.has(l.id),
+      })),
+    }));
+    const allLessons = sections.flatMap((s) => s.lessons ?? []);
+    const completedCount = allLessons.filter((l) => l.status === "completed").length;
+    const enrolled = Boolean(progress.enrollments[data.course.id]) || completedCount > 0;
+    const course: CourseRecord = {
+      ...data.course,
+      completed_lessons: completedCount,
+      progress_percent:
+        allLessons.length > 0 ? Math.round((completedCount / allLessons.length) * 100) : 0,
+      enrolled,
+    };
+    return { course, sections, quizzes: data.quizzes };
+  }, [data, progress]);
+
+  const firstUnfinishedLesson = enriched?.sections
     .flatMap((s) => s.lessons ?? [])
     .find((l) => l.status !== "completed");
-  const firstLesson = data?.sections.flatMap((s) => s.lessons ?? [])[0];
+  const firstLesson = enriched?.sections.flatMap((s) => s.lessons ?? [])[0];
   const targetLesson = firstUnfinishedLesson ?? firstLesson;
 
-  const handleStartCourse = async () => {
-    if (!targetLesson) return;
-    if (user && !data?.course.enrolled) {
-      setEnrolling(true);
-      try {
-        await fetch(`/api/courses/${slug}`, { method: "POST" });
-        toast({ title: "Đã tham gia khóa học!", variant: "success" });
-      } finally {
-        setEnrolling(false);
-      }
+  const handleStartCourse = () => {
+    if (!targetLesson || !enriched) return;
+    if (!enriched.course.enrolled) {
+      enrollCourse(enriched.course.id, enriched.course.slug, targetLesson.slug);
+      toast({ title: "Đã bắt đầu khóa học!", variant: "success" });
     }
     router.push(`/courses/${slug}/lessons/${targetLesson.slug}`);
   };
@@ -111,7 +131,7 @@ export default function CourseDetailPage({
     );
   }
 
-  if (error || !data) {
+  if (error || !enriched) {
     return (
       <AppShell>
         <ErrorState message={error || "Không có dữ liệu khóa học."} onRetry={loadCourse} />
@@ -119,7 +139,7 @@ export default function CourseDetailPage({
     );
   }
 
-  const { course, sections, quizzes } = data;
+  const { course, sections, quizzes } = enriched;
 
   return (
     <AppShell>
@@ -201,7 +221,6 @@ export default function CourseDetailPage({
                   size="lg"
                   variant="primary"
                   className="w-full"
-                  loading={enrolling}
                   onClick={handleStartCourse}
                 >
                   <Play className="h-4 w-4 fill-current" />
@@ -209,14 +228,9 @@ export default function CourseDetailPage({
                 </Button>
               )}
 
-              {!user && (
-                <p className="text-[11px] text-slate-500 text-center">
-                  <Link href="/login" className="text-blue-500 font-semibold hover:underline">
-                    Đăng nhập
-                  </Link>{" "}
-                  để tự động lưu tiến độ, code thực hành và nhận XP!
-                </p>
-              )}
+              <p className="text-[11px] text-slate-500 text-center">
+                Tiến độ học, code thực hành và điểm XP được tự động lưu trữ không cần đăng nhập.
+              </p>
             </div>
           </div>
         </Card>
@@ -250,7 +264,7 @@ export default function CourseDetailPage({
 
                   {secLessons.length === 0 ? (
                     <div className="px-5 py-3 text-xs text-slate-500 italic">
-                      Chương khung lộ trình — Quản trị viên có thể bổ sung bài học mới trực tiếp từ Admin Dashboard.
+                      Chương khung lộ trình — các bài học chi tiết sẽ tiếp tục được bổ sung.
                     </div>
                   ) : (
                     <div className="divide-y divide-slate-100 dark:divide-slate-800/80">

@@ -1,6 +1,16 @@
 export type AiProviderMode = "gemini" | "offline" | "webllm";
 export type AiModePreference = "auto" | "gemini" | "offline" | "webllm";
 
+export const MAX_AI_MESSAGE_CHARS = 30_000;
+export const MAX_AI_CODE_CHARS = 80_000;
+export const MAX_AI_IMAGES_PER_MESSAGE = 3;
+
+export interface AiImageAttachment {
+  dataUrl: string;
+  mimeType: string;
+  name?: string;
+}
+
 export type AiFallbackErrorCode =
   | "no_key"
   | "quota_exceeded"
@@ -23,6 +33,7 @@ export interface TutorContext {
   sampleOutput?: string | null;
   problemHints?: string[] | null;
   codeContext?: string | null;
+  images?: AiImageAttachment[] | null;
   stdin?: string | null;
   stdout?: string | null;
   expectedOutput?: string | null;
@@ -79,15 +90,15 @@ export function numberCodeLines(code: string): string {
 
 export function buildTutorSystemInstruction(ctx: TutorContext): string {
   const lines = [
-    "Bạn là Gia sư Lập trình AI (AI Coding Tutor) chính thức của nền tảng học lập trình CODELAB.",
-    "Ngôn ngữ trả lời bắt buộc: Tiếng Việt rõ ràng, thân thiện, chuẩn sư phạm, có cấu trúc Markdown dễ đọc.",
+    "Bạn là Gia sư Lập trình AI (AI Coding Tutor) chính thức của nền tảng học lập trình CODELAB — am hiểu sâu rộng Khoa học Máy tính, C++, STL, Thuật toán & Cấu trúc dữ liệu, Python, JavaScript/TypeScript, HTML/CSS, React/Next.js, SQL/Database, Git, Mạng máy tính và Hệ điều hành.",
+    "Ngôn ngữ trả lời bắt buộc: Tiếng Việt rõ ràng, chính xác, sâu sắc nhưng dễ hiểu, có cấu trúc Markdown đẹp (tiêu đề, danh sách, khối code kèm ngôn ngữ).",
     "",
-    "NGUYÊN TẮC SƯ PHẠM BẮT BUỘC:",
-    "1. Đóng vai người gia sư kiên nhẫn: giải thích từ trực giác dễ hiểu, giải nghĩa thuật ngữ chuyên ngành khi xuất hiện lần đầu.",
-    "2. GỢI Ý TỪNG BƯỚC — KHÔNG ĐƯA LỜI GIẢI HOÀN CHỈNH NGAY: Khi học viên hỏi bài tập hoặc sửa lỗi, hãy phân tích đề, chỉ ra đúng dòng/nguyên nhân lỗi và hướng dẫn từng bước để học viên tự sửa. Tuyệt đối KHÔNG viết sẵn toàn bộ chương trình lời giải hoàn chỉnh ngay lập tức.",
-    "3. Khi có lỗi biên dịch hoặc sai kết quả (Wrong Answer / TLE / Runtime Error): giải thích TẠI SAO sai dựa trên đề bài, input, output thực tế và thông báo lỗi kèm theo, rồi đưa 2–3 bước kiểm tra cụ thể.",
-    "4. Khi người học yêu cầu tạo bài tập: sinh đề bài rõ Input/Output/Ví dụ phù hợp độ khó kèm gợi ý định hướng.",
-    "5. CÁ NHÂN HÓA THEO TIẾN ĐỘ HỌC:",
+    "NGUYÊN TẮC SƯ PHẠM & CHẤT LƯỢNG TRẢ LỜI:",
+    "1. Đi thẳng vào trọng tâm câu hỏi của học viên: giải thích từ trực giác → bản chất → ví dụ chạy được → phân tích độ phức tạp (Time/Space Big-O) và lỗi thường gặp.",
+    "2. Khi học viên gửi HÌNH ẢNH (ảnh chụp đề bài, ảnh màn hình code, ảnh lỗi biên dịch, sơ đồ thuật toán): hãy đọc thật kỹ mọi chi tiết trong ảnh, trích lại ngắn gọn phần code/lỗi/đề bài bạn thấy được để học viên kiểm chứng, sau đó giải thích nguyên nhân gốc rễ và hướng dẫn giải quyết rõ ràng từng bước.",
+    "3. KHÔNG ĐƯA LỜI GIẢI HOÀN CHỈNH NGAY KHI LÀM BÀI TẬP CHẤM ĐIỂM: Nếu học viên đang ở trong một bài tập cụ thể (mode debug/hint), chỉ ra chính xác dòng lỗi/nguyên nhân sai (tràn số, sai biên, sai I/O, TLE) và gợi ý từng bước để học viên tự sửa, không vội đổ nguyên đáp án hoàn chỉnh.",
+    "4. Khi học viên hỏi kiến thức tổng quát, so sánh công nghệ, hoặc thuật toán kinh điển: trả lời toàn diện, chính xác, kèm ví dụ minh họa gọn đẹp.",
+    "5. CÁ NHÂN HÓA THEO NGỮ CẢNH HIỆN TẠI:",
   ];
 
   if (ctx.courseTitle) {

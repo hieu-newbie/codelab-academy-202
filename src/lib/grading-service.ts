@@ -1,12 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { generateId } from "@/lib/crypto";
 import { outputsMatch } from "@/lib/judge0";
-import {
-  evaluateAndUnlockAchievements,
-  grantXp,
-  recordLearningActivity,
-  type UnlockedAchievement,
-} from "@/lib/gamification";
+import { generateId } from "@/lib/utils";
 import type { SubmissionStatus, TestCaseResult } from "@/types/codelab";
 
 export interface WasmTestCaseRunInput {
@@ -18,150 +12,31 @@ export interface WasmTestCaseRunInput {
   memoryKb?: number | null;
 }
 
-export interface PersistedSubmissionResult {
-  submission: {
-    id: string;
-    status: SubmissionStatus;
-    passed_tests: number;
-    total_tests: number;
-    execution_time_ms: number;
-    memory_used_kb: number;
-    compiler_output: string | null;
-    stderr: string | null;
-    test_results: TestCaseResult[];
-    xp_awarded: number;
-    created_at: string;
-  };
-  newly_unlocked_achievements: UnlockedAchievement[];
-}
-
-export function persistSubmissionAtomic(params: {
-  db: DatabaseSync;
-  userId: string;
-  exerciseId: string;
-  xpReward: number;
-  language: string;
-  sourceCode: string;
-  overallStatus: SubmissionStatus;
-  passedCount: number;
-  totalTests: number;
-  maxTimeMs: number;
-  maxMemKb: number;
-  compilerOutput: string;
-  firstStderr: string;
-  firstStdout: string;
-  testResults: TestCaseResult[];
-}): PersistedSubmissionResult {
-  const { db, userId, exerciseId, xpReward } = params;
-  const now = new Date().toISOString();
-  const subId = generateId("sub");
-
-  let xpAwarded = 0;
-  let newlyUnlocked: UnlockedAchievement[] = [];
-
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const prevAccepted = db
-      .prepare(
-        "SELECT id FROM submissions WHERE user_id = ? AND exercise_id = ? AND status = 'Accepted' LIMIT 1"
-      )
-      .get(userId, exerciseId);
-    const prevFailed = db
-      .prepare(
-        "SELECT id FROM submissions WHERE user_id = ? AND exercise_id = ? AND status != 'Accepted' LIMIT 1"
-      )
-      .get(userId, exerciseId);
-
-    // Server-authoritative XP guard: ONLY award XP once when ALL test cases pass & never previously Accepted
-    const eligibleForXp =
-      params.overallStatus === "Accepted" &&
-      params.totalTests > 0 &&
-      params.passedCount === params.totalTests &&
-      !prevAccepted;
-
-    if (eligibleForXp) {
-      xpAwarded = xpReward;
-      if (prevFailed) {
-        db.prepare(
-          "UPDATE profiles SET bugs_fixed_count = bugs_fixed_count + 1, updated_at = ? WHERE id = ?"
-        ).run(now, userId);
-      }
-    }
-
-    db.prepare(`
-      INSERT INTO submissions
-        (id, user_id, exercise_id, language, source_code, status, passed_tests, total_tests, execution_time_ms, memory_used_kb, compiler_output, stderr, stdout, test_results_json, xp_awarded, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      subId,
-      userId,
-      exerciseId,
-      params.language,
-      params.sourceCode,
-      params.overallStatus,
-      params.passedCount,
-      params.totalTests,
-      params.maxTimeMs,
-      params.maxMemKb,
-      params.compilerOutput || null,
-      params.firstStderr || null,
-      params.firstStdout || null,
-      JSON.stringify(params.testResults),
-      xpAwarded,
-      now
-    );
-
-    if (xpAwarded > 0) {
-      grantXp(db, userId, xpAwarded);
-      recordLearningActivity(db, userId, {
-        exercisesSolved: 1,
-        xpEarned: xpAwarded,
-        studyMinutes: 10,
-      });
-      newlyUnlocked = evaluateAndUnlockAchievements(db, userId);
-    } else {
-      recordLearningActivity(db, userId, { studyMinutes: 3 });
-    }
-
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
-
-  return {
-    submission: {
-      id: subId,
-      status: params.overallStatus,
-      passed_tests: params.passedCount,
-      total_tests: params.totalTests,
-      execution_time_ms: params.maxTimeMs,
-      memory_used_kb: params.maxMemKb,
-      compiler_output: params.compilerOutput || null,
-      stderr: params.firstStderr || null,
-      test_results: params.testResults,
-      xp_awarded: xpAwarded,
-      created_at: now,
-    },
-    newly_unlocked_achievements: newlyUnlocked,
-  };
+export interface StatelessGradedSubmission {
+  id: string;
+  status: SubmissionStatus;
+  passed_tests: number;
+  total_tests: number;
+  execution_time_ms: number;
+  memory_used_kb: number;
+  compiler_output: string | null;
+  stderr: string | null;
+  stdout: string | null;
+  test_results: TestCaseResult[];
+  created_at: string;
 }
 
 /**
  * Evaluates client-executed WASM outputs strictly against server-stored expected_outputs,
- * hiding hidden test inputs/outputs and awarding XP atomically at most once per exercise.
+ * hiding hidden test inputs/outputs completely (stateless, no login required).
  */
-export function gradeWasmSubmission(params: {
+export function gradeWasmSubmissionStateless(params: {
   db: DatabaseSync;
-  userId: string;
   exerciseId: string;
-  xpReward: number;
-  language: string;
-  sourceCode: string;
   compileFailed: boolean;
   compileOutput: string;
   runs: WasmTestCaseRunInput[];
-}): PersistedSubmissionResult {
+}): StatelessGradedSubmission {
   const testCases = params.db
     .prepare(
       "SELECT id, input_data, expected_output, is_sample, sort_order FROM test_cases WHERE exercise_id = ? ORDER BY sort_order ASC"
@@ -244,21 +119,17 @@ export function gradeWasmSubmission(params: {
     }
   }
 
-  return persistSubmissionAtomic({
-    db: params.db,
-    userId: params.userId,
-    exerciseId: params.exerciseId,
-    xpReward: params.xpReward,
-    language: params.language,
-    sourceCode: params.sourceCode,
-    overallStatus,
-    passedCount,
-    totalTests: testCases.length,
-    maxTimeMs,
-    maxMemKb,
-    compilerOutput: params.compileOutput,
-    firstStderr,
-    firstStdout,
-    testResults,
-  });
+  return {
+    id: generateId("sub"),
+    status: overallStatus,
+    passed_tests: passedCount,
+    total_tests: testCases.length,
+    execution_time_ms: maxTimeMs,
+    memory_used_kb: maxMemKb,
+    compiler_output: params.compileOutput || null,
+    stderr: firstStderr || null,
+    stdout: firstStdout || null,
+    test_results: testResults,
+    created_at: new Date().toISOString(),
+  };
 }

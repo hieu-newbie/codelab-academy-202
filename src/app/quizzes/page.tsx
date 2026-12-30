@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -12,13 +12,15 @@ import {
   Zap,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
+import { useLocalProgress } from "@/components/providers";
 import { Badge, Button, Card, ErrorState, LoadingState } from "@/components/ui/primitives";
+import { aggregateWeakTopics } from "@/lib/local-storage";
 import { difficultyBadgeClasses } from "@/lib/utils";
 import type { QuizRecord } from "@/types/codelab";
 
 export default function QuizzesPage() {
-  const [quizzes, setQuizzes] = useState<QuizRecord[]>([]);
-  const [weakTopics, setWeakTopics] = useState<Array<{ topic: string; misses: number }>>([]);
+  const { progress } = useLocalProgress();
+  const [rawQuizzes, setRawQuizzes] = useState<QuizRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -27,10 +29,12 @@ export default function QuizzesPage() {
     setError(null);
     try {
       const res = await fetch("/api/quizzes", { cache: "no-store" });
-      if (!res.ok) throw new Error("Không thể tải danh sách bài kiểm tra.");
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || "Không thể tải danh sách bài kiểm tra.");
+      }
       const data = await res.json();
-      setQuizzes(data.quizzes || []);
-      setWeakTopics(data.weak_topics || []);
+      setRawQuizzes(data.quizzes || []);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Lỗi tải danh sách quiz.");
     } finally {
@@ -39,9 +43,26 @@ export default function QuizzesPage() {
   };
 
   useEffect(() => {
-    const t = setTimeout(() => loadQuizzes(), 0);
+    const t = setTimeout(() => {
+      void loadQuizzes();
+    }, 0);
     return () => clearTimeout(t);
   }, []);
+
+  const quizzes = useMemo(() => {
+    return rawQuizzes.map((q) => {
+      const attempts = progress.quizAttempts.filter((a) => a.quiz_id === q.id);
+      const best =
+        attempts.length > 0 ? Math.max(...attempts.map((a) => a.percentage)) : null;
+      return {
+        ...q,
+        attempts_count: attempts.length,
+        best_percentage: best,
+      };
+    });
+  }, [rawQuizzes, progress.quizAttempts]);
+
+  const weakTopics = useMemo(() => aggregateWeakTopics(progress), [progress]);
 
   return (
     <AppShell>

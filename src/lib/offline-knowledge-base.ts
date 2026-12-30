@@ -1,10 +1,27 @@
 import type { TutorContext, TutorHistoryMessage } from "@/lib/ai-tutor-shared";
 import { CLASSIC_PROBLEM_TOPICS } from "@/lib/offline-classic-problems";
+import { EXTENDED_KNOWLEDGE_TOPICS } from "@/lib/offline-knowledge-extended";
+import {
+  analyzeProblemStatementOffline,
+  expandVietnameseQuery,
+  searchCodelabCurriculum,
+  trySolveLiveQuery,
+} from "@/lib/offline-smart-solver";
 
 export interface KnowledgeTopic {
   id: string;
   title: string;
-  category: "C++ Cơ bản" | "C++ STL" | "Thuật toán" | "HTML" | "CSS" | "JavaScript" | "Lộ trình";
+  category:
+    | "C++ Cơ bản"
+    | "C++ STL"
+    | "Thuật toán"
+    | "HTML"
+    | "CSS"
+    | "JavaScript"
+    | "Web & Framework"
+    | "Khoa học máy tính"
+    | "Ngôn ngữ khác"
+    | "Lộ trình";
   language?: "cpp" | "html" | "css" | "javascript";
   /** High-priority exact phrases/tokens (matched against accent-stripped lowercase text) */
   primaryTerms: string[];
@@ -1476,20 +1493,21 @@ btn?.addEventListener("click", () => {
     primaryTerms: ["xin chao", "chao ban", "hello", "hi", "ban lam duoc gi", "giup gi", "huong dan su dung"],
     secondaryTerms: ["tro giup", "help"],
     summary:
-      "Chào bạn! Ngay cả ở chế độ **Offline thông minh** (không cần API key), mình đã được huấn luyện hơn **40+ chuyên đề & bài toán lập trình kinh điển** về C++, STL, Thuật toán, HTML, CSS và JavaScript.",
+      "Chào bạn! Ngay cả ở chế độ **Offline thông minh** (không cần API key), mình đã được huấn luyện **75+ chuyên đề sâu rộng**, **bộ tính toán/giải bài trực tiếp** và **tra cứu toàn bộ giáo trình CODELAB**.",
     keyPoints: [
-      "**Hỏi kiến thức & bài toán kinh điển:** ví dụ *\"học về map\"*, *\"đổi số nguyên sang số nhị phân\"*, *\"kiểm tra số nguyên tố\"*, *\"giải phương trình bậc 2\"*, *\"đệ quy là gì\"*, *\"CSS Flexbox\"*, *\"async/await\"*...",
-      "**So sánh 2 khái niệm:** ví dụ *\"so sánh map và unordered_map\"*, *\"so sánh stack và queue\"*, *\"so sánh Flexbox và Grid\"*.",
-      "**Tìm lỗi & Gợi ý sửa code:** bấm nút **Đính kèm code** (hoặc bấm **Hỏi AI** ngay trong bài tập / Sandbox) để mình chỉ rõ dòng lỗi và gợi ý từng bước.",
-      "**AI suy luận tự do 100% miễn phí:** Bấm chế độ **Trong trình duyệt** (chạy model **Qwen2.5-Coder** cục bộ trên GPU của bạn) hoặc gắn **`GEMINI_API_KEY`** miễn phí từ Google AI Studio!",
+      "**C++ & Thuật toán chuyên sâu:** `map`, `unordered_map`, `set`, `vector`, `deque`, `bitset/bitmask`, `OOP/class`, `ma trận 2D`, `Linked List`, `Dijkstra`, `DSU/Kruskal`, `Segment Tree/BIT`, `DP Knapsack/LIS/LCS`, `KMP/Trie`, `Lũy thừa nhị phân`, `N-Queens`...",
+      "**Bài toán kinh điển & Tính toán trực tiếp:** thử hỏi *\"đổi 42 sang nhị phân\"*, *\"97 có phải số nguyên tố không\"*, *\"UCLN của 48 và 18\"*, *\"N = 10^5 dùng O(N^2) có bị TLE không\"*, *\"quản lý sinh viên struct\"*, *\"năm nhuận\"*, *\"giai thừa\"*...",
+      "**Kiến thức CNTT & Web rộng:** `HTML/CSS/Tailwind`, `JavaScript (Event Loop, Closure, Async/Await)`, `TypeScript`, `React & Next.js`, `Python`, `SQL & Database`, `Git & GitHub`, `HTTP/REST API`, `Hệ điều hành (Process/Thread/Stack/Heap)`, `AI & Machine Learning`.",
+      "**AI suy luận tự do không giới hạn:** Dán trực tiếp **API key Gemini hoặc Groq miễn phí** ngay ở nút **\"Thêm key AI miễn phí\"** phía trên hoặc bật **Trong trình duyệt (Qwen2.5-Coder)**!",
     ],
     mistakes: [],
     practice: {
-      prompt: "Hãy thử gõ ngay một chủ đề bạn đang quan tâm — ví dụ: **`đổi số nguyên sang nhị phân`**, **`học về map`**, hoặc **`so sánh vector và set`**!",
-      hint: "Bạn cũng có thể vào mục **Tự code (Sandbox)** để tự viết và chạy thử C++ (`<bits/stdc++.h>`), HTML, CSS, JS ngay mà không cần bài tập.",
+      prompt: "Hãy thử gõ ngay một câu hỏi bất kỳ — ví dụ: **`đổi 255 sang hệ 16`**, **`giải thích Dijkstra`**, **`so sánh SQL và NoSQL`**, hoặc dán trực tiếp đoạn code cần sửa lỗi!",
+      hint: "Bạn có thể dán code trực tiếp vào ô chat (không cần bấm nút Đính kèm) để mình tự phát hiện lỗi theo từng dòng!",
     },
   },
   ...CLASSIC_PROBLEM_TOPICS,
+  ...EXTENDED_KNOWLEDGE_TOPICS,
 ];
 
 const VIETNAMESE_STOP_WORDS = new Set([
@@ -1506,7 +1524,7 @@ export interface TopicMatch {
 }
 
 export function matchOfflineTopics(query: string, ctx?: TutorContext): TopicMatch[] {
-  const norm = stripVietnameseAccents(query);
+  const norm = expandVietnameseQuery(stripVietnameseAccents(query));
   if (!norm) return [];
 
   const scored: TopicMatch[] = [];
@@ -1726,8 +1744,8 @@ function formatTopicReply(
 }
 
 /**
- * Answers conceptual, comparison, follow-up, and practice-generation questions
- * using the 25+ topic Vietnamese knowledge base without ever falling into an unrelated loop.
+ * Answers conceptual, live math/CS computation, comparison, follow-up, curriculum-search,
+ * and practice-generation questions using 75+ deep topics + live solver + CODELAB curriculum index.
  */
 export function answerKnowledgeQueryOffline(params: {
   message: string;
@@ -1735,7 +1753,27 @@ export function answerKnowledgeQueryOffline(params: {
   context: TutorContext;
 }): string {
   const { message, history, context } = params;
-  const norm = stripVietnameseAccents(message);
+  const norm = expandVietnameseQuery(stripVietnameseAccents(message));
+
+  // 0) Live dynamic solver for concrete calculations (base conversion, primality, GCD/LCM, TLE Big-O, ASCII, powers, factorial, quadratic, bitwise, arithmetic)
+  const liveSolved = trySolveLiveQuery(message);
+  if (liveSolved) {
+    return liveSolved;
+  }
+
+  // 0.5) Full pasted problem statements (with constraints like N <= 10^5, Q queries, updates, etc.)
+  // should go straight to Problem-to-Algorithm Architect before generic single-topic cards!
+  const looksLikeFullSpec =
+    message.trim().length >= 75 &&
+    (/\b(n\s*(?:<=|<|=)\s*(?:10\^\d+|1e\d+|\d{3,})|q\s*(?:<=|<|=)|truy van|gioi han|input.*output)\b/.test(norm) ||
+      /\b(cho mang|cho day|cho do thi|cho luoi|cho ma tran|de bai)\b/.test(norm));
+  if (looksLikeFullSpec) {
+    const architectReply = analyzeProblemStatementOffline(message);
+    if (architectReply) {
+      return architectReply;
+    }
+  }
+
   const matches = matchOfflineTopics(message, context);
 
   // 1) Side-by-side comparison if user asks "so sánh X và Y" and >= 2 distinct topics match
@@ -1743,9 +1781,18 @@ export function answerKnowledgeQueryOffline(params: {
     return formatComparisonReply(matches[0].topic, matches[1].topic);
   }
 
-  // 2) Direct topic match
+  // 2) Direct topic match (with optional related-topic cross-reference when query touches 2 distinct topics)
   if (matches.length > 0) {
-    return formatTopicReply(matches[0].topic, norm, context.mode);
+    const primaryReply = formatTopicReply(matches[0].topic, norm, context.mode);
+    if (
+      matches.length >= 2 &&
+      matches[1].score >= 22 &&
+      matches[1].topic.id !== matches[0].topic.id &&
+      matches[0].topic.id !== "greeting-help"
+    ) {
+      return `${primaryReply}\n\n---\n**Chủ đề liên quan bạn có thể hỏi tiếp:** *${matches[1].topic.title}* — nhắn tên chủ đề nếu muốn xem chi tiết!`;
+    }
+    return primaryReply;
   }
 
   // 3) Conversation-aware follow-up (e.g., "cho ví dụ", "lỗi hay gặp", "cho bài tập thêm", "giải thích kỹ hơn")
@@ -1775,8 +1822,27 @@ export function answerKnowledgeQueryOffline(params: {
     }
   }
 
-  // 4) Exercise-specific hint when user is inside an exercise without mentioning another topic
-  if (context.exerciseTitle || context.problemConstraints || (context.problemHints && context.problemHints.length > 0)) {
+  // 4) Full-text search across CODELAB's 24 interactive lessons & 12 coding challenges!
+  const curriculumHit = searchCodelabCurriculum(message);
+  if (curriculumHit) {
+    return curriculumHit;
+  }
+
+  // 4.5) Problem-to-Algorithm Architect: analyze pasted competitive/homework problem statements!
+  const problemBlueprint = analyzeProblemStatementOffline(message);
+  if (problemBlueprint) {
+    return problemBlueprint;
+  }
+
+  // 5) Exercise-specific hint ONLY when user is actively inside an exercise/lesson AND asking for a hint/help on it
+  const explicitlyAskingCurrentProblem =
+    context.mode === "hint" ||
+    context.mode === "debug" ||
+    /\b(bai nay|de nay|goi y|huong dan|lam sao|cach lam|bat dau|giai bai)\b/.test(norm);
+  if (
+    explicitlyAskingCurrentProblem &&
+    (context.exerciseTitle || context.problemConstraints || (context.problemHints && context.problemHints.length > 0))
+  ) {
     const lines = [
       `### Định hướng cho bài: ${context.exerciseTitle || context.lessonTitle || "Bài tập hiện tại"}`,
       "",
@@ -1788,21 +1854,21 @@ export function answerKnowledgeQueryOffline(params: {
       lines.push(`- **Gợi ý cốt lõi:** ${context.problemHints[0]}`);
     }
     lines.push(
-      "- Hãy bấm **Đính kèm code** hoặc dán đoạn code bạn đang viết để mình kiểm tra từng dòng lỗi (tràn số, thiếu `;`, sai vòng lặp, sai output) giúp bạn!"
+      "- Bạn có thể dán thẳng đoạn code đang viết vào khung chat (hoặc bấm **Đính kèm code**) để mình soi lỗi chi tiết theo từng dòng!"
     );
     return lines.join("\n");
   }
 
-  // 5) Honest, contextual guidance when topic is outside offline KB (never repeats unrelated Input/Output boilerplate!)
+  // 6) Honest, helpful guidance + instant path to unlock unlimited Gemini / Groq / WebLLM reasoning!
   return [
-    `### Mình chưa có bài giảng chuyên sâu ngoại tuyến cho câu hỏi: *"${message.trim().slice(0, 100)}"*`,
+    `### Câu hỏi nằm ngoài kho ngoại tuyến: *"${message.trim().slice(0, 120)}"*`,
     "",
-    "Hiện tại bạn đang dùng chế độ **Offline thông minh** (không dùng API cloud). Trong chế độ này, mình hỗ trợ rất tốt các nội dung sau:",
-    "- **C++ & STL:** `map`, `unordered_map`, `set`, `vector`, `stack`, `queue`, `priority_queue`, `pair`, `string`, `con trỏ`, `struct/OOP`, `tham trị & tham chiếu`, `tràn số long long`, `<bits/stdc++.h>`.",
-    "- **Thuật toán:** `đệ quy`, `sắp xếp sort`, `tìm kiếm nhị phân`, `số nguyên tố / sàng Eratosthenes`, `UCLN/BCNN`, `prefix sum`, `hai con trỏ / sliding window`, `Kadane`, `quy hoạch động DP`, `tham lam`, `BFS/DFS`, `Big-O`.",
-    "- **Web:** `HTML5 Semantic`, `CSS Flexbox`, `CSS Grid`, `Box Model`, `JavaScript map/filter/reduce`, `DOM & Event`, `async/await & Fetch API`.",
-    "- **Sửa lỗi code trực tiếp:** Bấm nút **Đính kèm code** bên dưới rồi dán đoạn code của bạn để mình chỉ chính xác dòng lỗi!",
+    "Bạn đang dùng chế độ **Offline thông minh** (chạy cục bộ không cần internet/API). Chế độ này hỗ trợ **75+ chủ đề CNTT & lập trình**, **tính toán trực tiếp** và **soi lỗi code**:",
+    "- **C++ & Thuật toán:** `map/unordered_map/set/vector/deque`, `bitset/bitmask`, `OOP/class`, `ma trận 2D`, `Linked List`, `Dijkstra`, `DSU/Kruskal`, `Topo Sort`, `Segment Tree/BIT`, `DP (Knapsack/LIS/LCS)`, `KMP/Trie`, `Lũy thừa nhị phân`, `N-Queens`, `sắp xếp`...",
+    "- **Tính toán trực tiếp:** *\"đổi 42 sang nhị phân\"*, *\"97 có phải số nguyên tố không\"*, *\"UCLN của 48 và 18\"*, *\"N = 10^5 dùng O(N^2) có bị TLE không\"*, *\"mã ASCII của A\"*.",
+    "- **Kiến thức rộng:** `Python`, `TypeScript`, `React/Next.js`, `JS Event Loop/Closure/Async`, `HTML/CSS/Tailwind`, `SQL/Database`, `Git/GitHub`, `HTTP/REST API`, `Hệ điều hành (Process/Thread/Stack/Heap)`, `AI/ML`.",
+    "- **Sửa lỗi code trực tiếp:** Dán thẳng đoạn code của bạn vào ô chat để mình kiểm tra từng dòng!",
     "",
-    "> *Mẹo:* Nếu bạn muốn hỏi đáp tự do mọi chủ đề phức tạp hơn, hãy bấm **\"Thêm key Gemini miễn phí\"** ở thanh trên (lấy từ Google AI Studio trong 1 phút) hoặc bật chế độ **Trong trình duyệt (WebLLM)**.",
+    "> **Muốn AI suy luận tự do mọi câu hỏi rộng như ChatGPT/Gemini?** Bấm nút **\"Thêm key AI miễn phí\"** ở thanh trên rồi dán key miễn phí từ **Google AI Studio (Gemini)** hoặc **Groq (Llama 3.3 70B)** để kích hoạt ngay trong 10 giây — hoặc bật **Trong trình duyệt (WebLLM)**!",
   ].join("\n");
 }

@@ -24,7 +24,11 @@
   - Tùy chọn nâng cao **WebLLM (WebGPU)** chạy model LLM nhỏ trực tiếp trong trình duyệt (chỉ bật khi người dùng chọn, tự kiểm tra WebGPU & có thanh tiến trình tải).
 - **Hỗ trợ PWA (Progressive Web App)**: Tích hợp `manifest.webmanifest`, bộ icon PNG chuẩn (`192x192`, `512x512`, `maskable`, `apple-touch-icon`), Service Worker (`/sw.js`) và nút **Tải App** cho phép cài đặt CODELAB trực tiếp lên màn hình chính Desktop / Android / iOS.
 - **Gamification chống gian lận**: XP, cấp độ, chuỗi Streak, bảng xếp hạng công khai (ẩn email/thông tin nhạy cảm), và 8 huy hiệu (bao gồm *First Code*, *Bug Hunter*, *Problem Solver*, *Consistency*, *Master*) chỉ được cấp phát từ backend khi xác nhận hoàn thành hợp lệ.
-- **Tài khoản & Hồ sơ cá nhân**: Đăng ký, đăng nhập, đăng xuất, quên mật khẩu, cập nhật hồ sơ, tải ảnh đại diện, đổi mật khẩu, lưu bài học & bài tập yêu thích, theo dõi lịch sử học tập.
+- **Không cần đăng nhập — Tự động lưu trữ toàn diện (SQLite + Trình duyệt + Sao lưu JSON)**:
+  - Mở trang là học ngay lập tức (không yêu cầu đăng ký/đăng nhập hay mật khẩu).
+  - Mỗi trình duyệt được tự động cấp hồ sơ học viên riêng qua cookie 1 năm và tự động đồng bộ hai chiều với `localStorage` qua API `/api/state/sync` — đảm bảo tiến độ bài học, XP, lịch sử Quiz, bài nộp C++, đánh dấu yêu thích và lịch sử Gia sư AI **không bao giờ mất kể cả khi triển khai trên Vercel Serverless**.
+  - Hỗ trợ **Xuất / Khôi phục file sao lưu `.json`** ngay trên trang **Hồ sơ cá nhân (`/profile`)** để chuyển toàn bộ tiến độ sang thiết bị khác.
+  - Tương thích sẵn sàng với **Vercel Serverless (Node.js 24 LTS)** nhờ tự động lưu SQLite vào `/tmp` (và fallback `:memory:`).
 - **Admin Dashboard (`/admin`)**: Bảo vệ bằng RBAC (`role === 'admin'`, chặn học viên bằng HTTP 403). Cho phép quản lý người dùng, thêm chương, **biên soạn & chỉnh sửa bài học trực tiếp không cần sửa code frontend**, tạo bài tập + bộ test case, thêm/xóa câu hỏi Quiz và xử lý báo lỗi người dùng.
 
 ---
@@ -50,14 +54,7 @@ npm run dev
 
 Mở trình duyệt tại `http://localhost:3000`.
 
-Trong chế độ local mặc định (khi chưa cấu hình Supabase), hệ thống tự động tạo cơ sở dữ liệu SQLite tại `data/codelab.db`, nạp toàn bộ giáo trình chuẩn và (nếu `ENABLE_DEMO_SEED=true`) tạo riêng các tài khoản trải nghiệm chế độ Demo:
-
-| Vai trò | Email | Mật khẩu | Ghi chú |
-|---|---|---|---|
-| **Học viên Demo** | `demo@codelab.vn` | `Demo@1234` | Có sẵn tiến độ mẫu, lịch sử Quiz và biểu đồ hoạt động |
-| **Quản trị viên (Admin)** | `admin@codelab.vn` | `Admin@1234` | Truy cập đầy đủ `/admin` CMS Dashboard |
-
-> Bạn cũng có thể đăng ký tài khoản mới tại `/register` — mọi tài khoản mới luôn bắt đầu hoàn toàn sạch từ **0 XP, 0 bài học, 0 streak**.
+Trong chế độ local mặc định, hệ thống tự động tạo cơ sở dữ liệu SQLite tại `data/codelab.db` (hoặc `/tmp/codelab.db` khi chạy trên Vercel Serverless), nạp toàn bộ 4 khóa học, 12 bài tập và 4 bài kiểm tra Quiz. Bạn có thể vào học, làm Quiz, nộp bài và tùy chỉnh hồ sơ ngay lập tức **không cần đăng nhập** — toàn bộ dữ liệu được tự động đồng bộ với trình duyệt!
 
 ---
 

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -14,6 +14,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
+import { useLocalProgress } from "@/components/providers";
 import {
   Badge,
   Button,
@@ -40,7 +41,8 @@ function CourseIcon({ icon }: { icon: string }) {
 }
 
 export default function CoursesPage() {
-  const [courses, setCourses] = useState<CourseRecord[]>([]);
+  const { progress } = useLocalProgress();
+  const [rawCourses, setRawCourses] = useState<CourseRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [langFilter, setLangFilter] = useState("all");
@@ -53,7 +55,7 @@ export default function CoursesPage() {
       const res = await fetch("/api/courses", { cache: "no-store" });
       if (!res.ok) throw new Error("Không thể tải danh sách khóa học.");
       const data = await res.json();
-      setCourses(data.courses || []);
+      setRawCourses(data.courses || []);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Lỗi tải khóa học.");
     } finally {
@@ -62,9 +64,26 @@ export default function CoursesPage() {
   };
 
   useEffect(() => {
-    const t = setTimeout(() => fetchCourses(), 0);
+    const t = setTimeout(() => {
+      void fetchCourses();
+    }, 0);
     return () => clearTimeout(t);
   }, []);
+
+  const courses = useMemo(() => {
+    return rawCourses.map((c) => {
+      const done = Object.values(progress.lessonProgress).filter(
+        (lp) => lp.courseId === c.id && lp.status === "completed"
+      ).length;
+      const total = c.lesson_count ?? 0;
+      return {
+        ...c,
+        completed_lessons: done,
+        progress_percent: total > 0 ? Math.round((done / total) * 100) : 0,
+        enrolled: Boolean(progress.enrollments[c.id]) || done > 0,
+      };
+    });
+  }, [rawCourses, progress]);
 
   const filtered = courses.filter((c) => {
     const matchLang = langFilter === "all" || c.language === langFilter;

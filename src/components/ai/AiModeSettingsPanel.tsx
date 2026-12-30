@@ -11,12 +11,17 @@ import {
   Loader2,
   Power,
   Sparkles,
+  Trash2,
   WifiOff,
   X,
 } from "lucide-react";
-import { useAiMode } from "@/components/ai/AiModeProvider";
+import {
+  detectApiKeyProvider,
+  useAiMode,
+  type UserApiKeyProvider,
+} from "@/components/ai/AiModeProvider";
 import { Badge, Button } from "@/components/ui/primitives";
-import { getAiModeDisplayLabel, getAiTutorSetupGuide } from "@/lib/ai-tutor-shared";
+import { getAiModeDisplayLabel } from "@/lib/ai-tutor-shared";
 import { WEBLLM_MODEL_OPTIONS, type WebLlmModelKey } from "@/lib/webllm-tutor";
 
 interface AiModeSettingsPanelProps {
@@ -24,8 +29,11 @@ interface AiModeSettingsPanelProps {
 }
 
 export function AiModeBadgePill({ className = "" }: { className?: string }) {
-  const { activeMode } = useAiMode();
-  const label = getAiModeDisplayLabel(activeMode);
+  const { activeMode, userApiKey, userApiKeyProvider, serverGeminiConfigured } = useAiMode();
+  const label =
+    activeMode === "gemini" && !serverGeminiConfigured && userApiKey && userApiKeyProvider === "groq"
+      ? "Groq AI"
+      : getAiModeDisplayLabel(activeMode);
   const style =
     activeMode === "gemini"
       ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
@@ -55,6 +63,9 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
   const {
     activeMode,
     serverGeminiConfigured,
+    cloudAiReady,
+    userApiKey,
+    userApiKeyProvider,
     webGpu,
     webLlmStatus,
     webLlmProgress,
@@ -62,6 +73,8 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
     webLlmError,
     fallbackNotice,
     setPreference,
+    saveUserApiKey,
+    clearUserApiKey,
     setWebLlmModelKey,
     checkWebGpu,
     enableWebLlm,
@@ -71,10 +84,13 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
 
   const [showKeyGuide, setShowKeyGuide] = useState(false);
   const [showWebLlmPanel, setShowWebLlmPanel] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [providerInput, setProviderInput] = useState<UserApiKeyProvider>("gemini");
+  const [keySavedBanner, setKeySavedBanner] = useState(false);
 
   const handleSelectGemini = () => {
     setShowWebLlmPanel(false);
-    if (!serverGeminiConfigured) {
+    if (!cloudAiReady) {
       setShowKeyGuide(true);
       setPreference("auto");
       return;
@@ -100,10 +116,28 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
     }
   };
 
-  const setupSteps = getAiTutorSetupGuide();
+  const handleSaveKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = keyInput.trim();
+    if (!trimmed) return;
+    const detected = trimmed.startsWith("gsk_") ? "groq" : providerInput;
+    saveUserApiKey(trimmed, detected);
+    setKeyInput("");
+    setKeySavedBanner(true);
+    setTimeout(() => setKeySavedBanner(false), 3500);
+  };
+
+  const cloudLabel =
+    !serverGeminiConfigured && userApiKey && userApiKeyProvider === "groq"
+      ? "Groq AI"
+      : "Gemini / AI Cloud";
 
   return (
-    <div className={`border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 ${compact ? "px-4 py-2.5" : "p-3.5"} space-y-2.5 text-xs`}>
+    <div
+      className={`border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 ${
+        compact ? "px-4 py-2.5" : "p-3.5"
+      } space-y-2.5 text-xs`}
+    >
       {/* Mode switcher pills */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -117,14 +151,14 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
                 : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-emerald-500/40"
             }`}
             title={
-              serverGeminiConfigured
-                ? "Dùng Google Gemini API phía server"
-                : "Chưa có GEMINI_API_KEY — bấm xem hướng dẫn thêm key miễn phí"
+              cloudAiReady
+                ? "Đang dùng AI Cloud thông minh (Gemini / Groq)"
+                : "Bấm để dán API key miễn phí (Google Gemini hoặc Groq) dùng ngay!"
             }
           >
             <Cloud className="h-3 w-3" />
-            Gemini
-            {!serverGeminiConfigured && <span className="text-[10px] opacity-70">(chưa có key)</span>}
+            {cloudLabel}
+            {!cloudAiReady && <span className="text-[10px] opacity-70">(chưa có key)</span>}
           </button>
 
           <button
@@ -135,7 +169,7 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
                 ? "border-cyan-500/40 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300"
                 : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-cyan-500/40"
             }`}
-            title="Phân tích lỗi biên dịch, output sai và lỗi C++ phổ biến không cần API key"
+            title="75+ chuyên đề sâu rộng, tính toán trực tiếp & soi lỗi code không cần API key"
           >
             <WifiOff className="h-3 w-3" />
             Offline
@@ -149,7 +183,7 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
                 ? "border-purple-500/40 bg-purple-500/15 text-purple-700 dark:text-purple-300"
                 : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-purple-500/40"
             }`}
-            title="Tùy chọn nâng cao: chạy model LLM nhỏ trực tiếp trên WebGPU trình duyệt"
+            title="Tùy chọn nâng cao: chạy model Qwen2.5-Coder trực tiếp trên GPU trình duyệt"
           >
             <Cpu className="h-3 w-3" />
             Trong trình duyệt
@@ -158,38 +192,45 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
 
         <button
           type="button"
-          onClick={() => setShowKeyGuide((v) => !v)}
+          onClick={() => {
+            setShowWebLlmPanel(false);
+            setShowKeyGuide((v) => !v);
+          }}
           className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
         >
           <KeyRound className="h-3 w-3" />
-          {showKeyGuide ? "Ẩn hướng dẫn key" : "Thêm key Gemini miễn phí"}
+          {showKeyGuide
+            ? "Ẩn cấu hình key"
+            : userApiKey
+            ? "Đổi / Xóa API key"
+            : "Thêm key AI miễn phí"}
         </button>
       </div>
 
-      {/* Clear mode hint when running Offline without Gemini API key */}
-      {activeMode === "offline" && !serverGeminiConfigured && !showWebLlmPanel && !showKeyGuide && (
+      {/* Clear mode hint when running Offline without cloud key */}
+      {activeMode === "offline" && !cloudAiReady && !showWebLlmPanel && !showKeyGuide && (
         <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-          Đang dùng <strong>Offline thông minh</strong> (40+ chủ đề C++/Web & sửa lỗi tức thì). Muốn AI suy luận tự do mọi đề bài? Bấm{" "}
-          <button
-            type="button"
-            onClick={() => void handleSelectWebLlm()}
-            className="font-semibold text-purple-600 dark:text-purple-400 hover:underline cursor-pointer"
-          >
-            Trong trình duyệt (Qwen2.5-Coder miễn phí)
-          </button>{" "}
-          hoặc{" "}
+          Đang dùng <strong>Offline thông minh</strong> (75+ chuyên đề, thiết kế thuật toán, tính toán trực tiếp &amp; soi lỗi C++/JS/Python). Muốn AI <strong>đọc ảnh chụp màn hình (Vision)</strong> &amp; suy luận không giới hạn?{" "}
           <button
             type="button"
             onClick={() => setShowKeyGuide(true)}
             className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
           >
-            gắn GEMINI_API_KEY miễn phí
+            Dán API key Gemini / Groq miễn phí ngay tại đây
+          </button>{" "}
+          hoặc bật{" "}
+          <button
+            type="button"
+            onClick={() => void handleSelectWebLlm()}
+            className="font-semibold text-purple-600 dark:text-purple-400 hover:underline cursor-pointer"
+          >
+            Qwen2.5-Coder trong trình duyệt
           </button>
           .
         </p>
       )}
 
-      {/* Automatic fallback notice banner (Quota / Invalid Key / Network Error / WebLLM failure) */}
+      {/* Automatic fallback notice banner */}
       {fallbackNotice && (
         <div className="flex items-start justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-200">
           <div className="flex items-start gap-2">
@@ -207,30 +248,87 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
         </div>
       )}
 
-      {/* Short Google AI Studio free key setup guide */}
+      {/* Instant Direct Free API Key Setup (Gemini or Groq) — works immediately without editing .env */}
       {showKeyGuide && (
-        <div className="rounded-xl border border-blue-500/30 bg-blue-500/5 p-3 space-y-2 text-[11px]">
-          <div className="flex items-center justify-between gap-2">
+        <div className="rounded-xl border border-blue-500/30 bg-blue-500/5 p-3 space-y-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="font-bold text-blue-700 dark:text-blue-300 flex items-center gap-1.5">
               <Sparkles className="h-3.5 w-3.5" />
-              Cách thêm GEMINI_API_KEY miễn phí (Google AI Studio)
+              Kích hoạt AI siêu thông minh miễn phí (dán trực tiếp, không cần sửa file)
             </p>
-            <a
-              href="https://aistudio.google.com/apikey"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 hover:underline"
-            >
-              Mở AI Studio <ExternalLink className="h-3 w-3" />
-            </a>
+            <div className="flex items-center gap-3">
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                Lấy key Gemini <ExternalLink className="h-3 w-3" />
+              </a>
+              <a
+                href="https://console.groq.com/keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+              >
+                Lấy key Groq (Free) <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
           </div>
-          <ol className="list-decimal list-inside space-y-1 text-slate-700 dark:text-slate-300 leading-relaxed">
-            {setupSteps.map((s, idx) => (
-              <li key={idx}>{s}</li>
-            ))}
-          </ol>
-          <p className="text-[10px] text-slate-500">
-            Trong lúc chưa có key, chế độ <strong>Offline thông minh</strong> vẫn hoạt động tức thì để phân tích lỗi và gợi ý từng bước!
+
+          {userApiKey ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-800 dark:text-emerald-200">
+              <span className="flex items-center gap-1.5 font-semibold">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                Đã kích hoạt {userApiKeyProvider === "groq" ? "Groq AI (Llama 3.3 70B)" : "Google Gemini"} (
+                <code className="font-mono">{userApiKey.slice(0, 6)}••••{userApiKey.slice(-4)}</code>)
+              </span>
+              <button
+                type="button"
+                onClick={clearUserApiKey}
+                className="inline-flex items-center gap-1 text-rose-500 font-semibold hover:underline cursor-pointer"
+              >
+                <Trash2 className="h-3 w-3" /> Xóa key
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleSaveKey} className="flex flex-wrap items-center gap-2">
+              <select
+                value={providerInput}
+                onChange={(e) => setProviderInput(e.target.value as UserApiKeyProvider)}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-[11px] font-semibold"
+                aria-label="Chọn nhà cung cấp AI"
+              >
+                <option value="gemini">Google Gemini (AIza...)</option>
+                <option value="groq">Groq Free Llama 70B (gsk_...)</option>
+              </select>
+              <input
+                type="password"
+                value={keyInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setKeyInput(val);
+                  if (val.trim().length >= 4) {
+                    setProviderInput(detectApiKeyProvider(val));
+                  }
+                }}
+                placeholder="Dán API key miễn phí (AIza... hoặc gsk_...) vào đây"
+                className="flex-1 min-w-[200px] rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 font-mono text-base sm:text-[11px] outline-none focus:border-blue-500"
+              />
+              <Button type="submit" size="sm" variant="primary" disabled={!keyInput.trim()}>
+                Lưu & Bật ngay
+              </Button>
+            </form>
+          )}
+
+          {keySavedBanner && (
+            <p className="text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Đã lưu vào trình duyệt! Hãy đặt câu hỏi bất kỳ để thử sức AI ngay.
+            </p>
+          )}
+
+          <p className="text-[10px] text-slate-500 leading-relaxed">
+            Key chỉ được lưu cục bộ trong trình duyệt của bạn (không lưu vào cơ sở dữ liệu). Khi chạy trên server/Vercel, bạn cũng có thể đặt biến môi trường <code className="font-mono">GEMINI_API_KEY</code> dùng chung cho mọi người.
           </p>
         </div>
       )}
@@ -262,7 +360,6 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
             </Badge>
           </div>
 
-          {/* WebGPU capability check result */}
           {webGpu.checked && !webGpu.supported ? (
             <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-rose-700 dark:text-rose-300 flex items-start gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -274,7 +371,7 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
           ) : (
             <>
               <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                Chạy trực tiếp một model LLM nhỏ ngay trên GPU máy bạn — không cần API key và không gửi code ra ngoài. Model chỉ được tải về (và lưu cache) khi bạn chủ động bấm nút bên dưới.
+                Chạy trực tiếp model LLM ngay trên GPU máy bạn — không cần API key và không gửi code ra ngoài. Model chỉ được tải về (và lưu cache) khi bạn chủ động bấm nút bên dưới.
               </p>
 
               {webGpu.checked && webGpu.supported && (
@@ -324,7 +421,6 @@ export function AiModeSettingsPanel({ compact = false }: AiModeSettingsPanelProp
                 )}
               </div>
 
-              {/* First-load download progress bar */}
               {(webLlmStatus === "downloading" || webLlmStatus === "checking") && (
                 <div className="space-y-1.5 pt-1">
                   <div className="flex items-center justify-between gap-2 text-purple-700 dark:text-purple-300 font-semibold">

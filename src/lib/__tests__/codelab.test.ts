@@ -1,15 +1,20 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { commands } from "@yowasp/clang";
 import { WASI, File as WasiFile, OpenFile, ConsoleStdout } from "@bjorn3/browser_wasi_shim";
 import manifest from "@/app/manifest";
 import { BITS_STDCPP_HEADER } from "@/lib/cpp-bits-header";
-import { hashPassword, signSessionToken, verifyPassword, verifySessionToken } from "@/lib/crypto";
 import { gradeQuizAttempt } from "@/lib/quiz-grader";
 import { executeWithJudge0, mapJudge0Status, normalizeOutput, outputsMatch } from "@/lib/judge0";
 import { parseClangDiagnostics, translateClangMessageToVietnamese } from "@/lib/cpp-diagnostics";
-import { gradeWasmSubmission } from "@/lib/grading-service";
+import { gradeWasmSubmissionStateless } from "@/lib/grading-service";
+import {
+  MAX_AI_CODE_CHARS,
+  MAX_AI_IMAGES_PER_MESSAGE,
+  MAX_AI_MESSAGE_CHARS,
+} from "@/lib/ai-tutor-shared";
 import {
   askAiCodingTutor,
   buildTutorSystemInstruction,
@@ -18,30 +23,113 @@ import {
 } from "@/lib/ai-tutor";
 import { analyzeCppCodeStatically, generateOfflineTutorReply } from "@/lib/offline-tutor";
 import { checkWebGpuSupport } from "@/lib/webllm-tutor";
-import { createTestDb } from "@/lib/db/sqlite";
+import { createTestDb, getDbEpoch, resolveDbFilePath } from "@/lib/db/sqlite";
+import { SEED_QUIZZES } from "@/lib/seed/quizzes-seed";
+import { computeLevelInfo } from "@/lib/levels";
 import {
-  computeLevelInfo,
-  evaluateAndUnlockAchievements,
-  grantXp,
-  recordLearningActivity,
-} from "@/lib/gamification";
+  aggregateWeakTopics,
+  buildActivitySeries,
+  completeLessonState,
+  createEmptyProgressState,
+  parseProgressBackupJson,
+  recordExerciseSubmissionState,
+  recordQuizAttemptState,
+  saveAiConversationTurnState,
+  saveLessonCodeState,
+  toggleLessonBookmarkState,
+} from "@/lib/local-storage";
 
-describe("Security: Cryptography & Session Signing", () => {
-  it("hashes and verifies passwords with scrypt securely", () => {
-    const hash = hashPassword("Secret@2026");
-    expect(hash.startsWith("scrypt:")).toBe(true);
-    expect(verifyPassword("Secret@2026", hash)).toBe(true);
-    expect(verifyPassword("WrongPassword", hash)).toBe(false);
-  });
+describe("LocalStorage Unified Progress & Open-Access Architecture", () => {
+  it("tracks lesson completion, saved code, XP, streak, badges, quiz weak topics, and JSON backup without auth", () => {
+    let state = createEmptyProgressState();
+    expect(state.xp).toBe(0);
+    expect(state.level).toBe(1);
+    expect(state.streak.current_streak).toBe(0);
 
-  it("signs, verifies, and rejects tampered session tokens", () => {
-    const token = signSessionToken({ uid: "usr_123", role: "student" });
-    const parsed = verifySessionToken(token);
-    expect(parsed?.uid).toBe("usr_123");
-    expect(parsed?.role).toBe("student");
+    // Save lesson code & bookmark
+    const lessonMeta = {
+      lessonId: "lesson-cpp-01",
+      lessonSlug: "lam-quen-voi-lap-trinh-cpp",
+      lessonTitle: "Làm quen với lập trình C++",
+      courseId: "course-cpp",
+      courseSlug: "cpp-programming",
+      xpReward: 50,
+      estimatedMinutes: 15,
+    };
+    state = saveLessonCodeState(state, lessonMeta, '#include <iostream>\nint main(){ return 0; }');
+    expect(state.lessonProgress["lesson-cpp-01"]?.savedCode).toContain("#include <iostream>");
 
-    const tampered = `${token.slice(0, -2)}xx`;
-    expect(verifySessionToken(tampered)).toBeNull();
+    const bmRes = toggleLessonBookmarkState(state, "lesson-cpp-01");
+    state = bmRes.nextState;
+    expect(bmRes.bookmarked).toBe(true);
+    expect(state.lessonBookmarks).toContain("lesson-cpp-01");
+
+    // Complete lesson once -> +50 XP + First Code badge (+50 bonus XP) + streak = 1
+    const comp1 = completeLessonState(state, lessonMeta);
+    state = comp1.nextState;
+    expect(comp1.xpGranted).toBe(50);
+    expect(comp1.newlyUnlocked.some((a) => a.code === "first_code")).toBe(true);
+    expect(state.xp).toBe(100);
+    expect(state.streak.current_streak).toBe(1);
+
+    // Re-completing same lesson NEVER duplicates XP
+    const comp2 = completeLessonState(state, lessonMeta);
+    expect(comp2.xpGranted).toBe(0);
+    expect(comp2.nextState.xp).toBe(100);
+
+    // Record Quiz attempt with weak topics & verify aggregation
+    const quizRes = recordQuizAttemptState(state, {
+      quizId: "quiz-cpp-basics",
+      quizSlug: "kiem-tra-nen-tang-cpp",
+      quizTitle: "Kiểm tra nền tảng C++",
+      xpReward: 80,
+      score: 72,
+      maxScore: 80,
+      percentage: 90,
+      passed: true,
+      weakTopics: ["Nhập xuất dữ liệu"],
+      bugsFoundCount: 1,
+      durationSeconds: 180,
+    });
+    state = quizRes.nextState;
+    expect(quizRes.xpAwarded).toBe(80);
+    expect(quizRes.newlyUnlocked.some((a) => a.code === "quiz_ace")).toBe(true);
+    expect(aggregateWeakTopics(state)[0]).toEqual({ topic: "Nhập xuất dữ liệu", misses: 1 });
+
+    // Record AI conversation turn & verify JSON backup roundtrip
+    const aiTurn = saveAiConversationTurnState(state, {
+      conversationId: null,
+      titleHint: "Hỏi về vector trong C++",
+      userMessage: {
+        id: "m1",
+        conversation_id: "new",
+        role: "user",
+        content: "vector là gì?",
+        code_context: null,
+        created_at: new Date().toISOString(),
+      },
+      assistantMessage: {
+        id: "m2",
+        conversation_id: "new",
+        role: "assistant",
+        content: "std::vector là mảng động trong C++.",
+        code_context: null,
+        created_at: new Date().toISOString(),
+      },
+    });
+    state = aiTurn.nextState;
+    expect(state.aiConversations).toHaveLength(1);
+    expect(state.aiMessages[aiTurn.conversationId]).toHaveLength(2);
+
+    const series = buildActivitySeries(state);
+    expect(series.activity_daily).toHaveLength(7);
+    expect(series.activity_weekly).toHaveLength(4);
+    expect(series.activity_monthly).toHaveLength(6);
+
+    const restored = parseProgressBackupJson(JSON.stringify(state));
+    expect(restored).not.toBeNull();
+    expect(restored?.xp).toBe(state.xp);
+    expect(restored?.quizAttempts).toHaveLength(1);
   });
 });
 
@@ -370,9 +458,9 @@ describe("AI Tutor Provider Priority, Smart Offline Analyzer, Fallback & WebGPU 
   });
 });
 
-describe("Database Curriculum Seed & Backend Gamification", () => {
-  it("seeds all 4 courses, 18 C++ sections, exercises, quizzes, and awards verified XP", () => {
-    const db = createTestDb(false);
+describe("Database Curriculum Seed & Level Progression", () => {
+  it("seeds all 4 courses, 18 C++ sections, exercises, quizzes, and computes levels accurately", () => {
+    const db = createTestDb();
 
     const courses = db.prepare("SELECT COUNT(*) as c FROM courses").get() as { c: number };
     const cppSections = db
@@ -389,29 +477,6 @@ describe("Database Curriculum Seed & Backend Gamification", () => {
     expect(cppLessons.c).toBeGreaterThanOrEqual(18);
     expect(exercises.c).toBeGreaterThanOrEqual(12);
     expect(quizzes.c).toBeGreaterThanOrEqual(4);
-
-    // Fresh user starts at 0 XP & Level 1
-    const now = new Date().toISOString();
-    db.prepare("INSERT INTO users (id, email, password_hash, created_at) VALUES ('u1', 'u1@test.vn', 'h', ?)").run(now);
-    db.prepare(`
-      INSERT INTO profiles (id, email, full_name, username, role, xp, level, theme, preferred_language, total_study_minutes, bugs_fixed_count, created_at, updated_at)
-      VALUES ('u1', 'u1@test.vn', 'Test User', 'test_u1', 'student', 0, 1, 'dark', 'cpp', 0, 0, ?, ?)
-    `).run(now, now);
-
-    // Complete 1 lesson -> backend grants XP & unlocks First Code badge
-    db.prepare(`
-      INSERT INTO lesson_progress (id, user_id, lesson_id, course_id, status, xp_awarded, completed_at, updated_at)
-      VALUES ('lp1', 'u1', 'lesson-cpp-01', 'course-cpp', 'completed', 1, ?, ?)
-    `).run(now, now);
-
-    const resXp = grantXp(db, "u1", 50);
-    expect(resXp.xp).toBe(50);
-
-    const streak = recordLearningActivity(db, "u1", { lessonsCompleted: 1, xpEarned: 50, studyMinutes: 15 });
-    expect(streak.currentStreak).toBe(1);
-
-    const unlocked = evaluateAndUnlockAchievements(db, "u1");
-    expect(unlocked.some((a) => a.code === "first_code")).toBe(true);
 
     // Level computation check
     expect(computeLevelInfo(0).level).toBe(1);
@@ -553,31 +618,24 @@ describe("Automated C++ Grading, Output Normalization, Diagnostics & XP Idempote
     expect(parsed.vietnameseSummary).toContain("Dòng 6, cột 5");
   });
 
-  it("grades CL-001 edge cases (0, negatives, LLONG_MAX), masks hidden tests, and awards XP strictly once", async () => {
-    const db = createTestDb(false);
-    const now = new Date().toISOString();
-    db.prepare("INSERT INTO users (id, email, password_hash, created_at) VALUES ('u_grade', 'g@test.vn', 'h', ?)").run(
-      now
-    );
-    db.prepare(`
-      INSERT INTO profiles (id, email, full_name, username, role, xp, level, theme, preferred_language, total_study_minutes, bugs_fixed_count, created_at, updated_at)
-      VALUES ('u_grade', 'g@test.vn', 'Grader Student', 'grader_u1', 'student', 0, 1, 'dark', 'cpp', 0, 0, ?, ?)
-    `).run(now, now);
+  it("grades CL-001 edge cases (0, negatives, LLONG_MAX), masks hidden tests, and awards XP strictly once in localStorage", async () => {
+    const db = createTestDb();
 
     const ex = db
-      .prepare("SELECT id, xp_reward FROM exercises WHERE id = 'ex-001'")
-      .get() as { id: string; xp_reward: number };
+      .prepare("SELECT id, code, slug, title, xp_reward FROM exercises WHERE id = 'ex-001'")
+      .get() as { id: string; code: string; slug: string; title: string; xp_reward: number };
     const testCases = db
       .prepare(
         "SELECT id, input_data, expected_output, is_sample FROM test_cases WHERE exercise_id = 'ex-001' ORDER BY sort_order ASC"
       )
       .all() as Array<{ id: string; input_data: string; expected_output: string; is_sample: number }>;
 
-    // Verify all 7 edge-case test cases exist (sample, positive, 0 0, mixed, big negatives, near LLONG_MAX, opposite limits)
     expect(testCases.length).toBe(7);
     expect(testCases.some((t) => t.input_data.trim() === "0 0" && t.expected_output.trim() === "0")).toBe(true);
     expect(testCases.some((t) => t.input_data.includes("-4000000000000000000"))).toBe(true);
     expect(testCases.some((t) => t.expected_output.trim() === "9223372036854775807")).toBe(true);
+
+    let localState = createEmptyProgressState();
 
     // 1) Wrong solution using 32-bit int overflows on long long edge cases -> 0 XP & hidden tests masked
     const intCode = `#include <iostream>\nusing namespace std;\nint main(){ int a, b; cin >> a >> b; cout << a + b; return 0; }`;
@@ -587,31 +645,46 @@ describe("Automated C++ Grading, Output Normalization, Diagnostics & XP Idempote
       const out = await runCompiledWasmForTest(intMod, tc.input_data);
       intRuns.push({ testCaseId: tc.id, status: "Accepted" as const, stdout: out, stderr: "", timeMs: 3, memoryKb: 512 });
     }
-    const failRes = gradeWasmSubmission({
+    const failGraded = gradeWasmSubmissionStateless({
       db,
-      userId: "u_grade",
       exerciseId: ex.id,
-      xpReward: ex.xp_reward,
-      language: "cpp",
-      sourceCode: intCode,
       compileFailed: false,
       compileOutput: "",
       runs: intRuns,
     });
+    const failSaved = recordExerciseSubmissionState(localState, {
+      exerciseId: ex.id,
+      exerciseSlug: ex.slug,
+      exerciseCode: ex.code,
+      exerciseTitle: ex.title,
+      xpReward: ex.xp_reward,
+      language: "cpp",
+      sourceCode: intCode,
+      status: failGraded.status,
+      passedTests: failGraded.passed_tests,
+      totalTests: failGraded.total_tests,
+      executionTimeMs: failGraded.execution_time_ms,
+      memoryUsedKb: failGraded.memory_used_kb,
+      compilerOutput: failGraded.compiler_output,
+      stderr: failGraded.stderr,
+      stdout: failGraded.stdout,
+      testResults: failGraded.test_results,
+    });
+    localState = failSaved.nextState;
 
-    expect(failRes.submission.status).toBe("Wrong Answer");
-    expect(failRes.submission.passed_tests).toBeLessThan(testCases.length);
-    expect(failRes.submission.xp_awarded).toBe(0);
+    expect(failSaved.submission.status).toBe("Wrong Answer");
+    expect(failSaved.submission.passed_tests).toBeLessThan(testCases.length);
+    expect(failSaved.xpAwarded).toBe(0);
 
     // Public test #1 exposes input, expectedOutput, actualOutput
-    const publicCard = failRes.submission.test_results.find((r) => r.isSample);
+    const publicCard = failSaved.submission.test_results.find((r) => r.isSample);
     expect(publicCard).toBeDefined();
     expect(publicCard?.input).toBeDefined();
     expect(publicCard?.expectedOutput).toBeDefined();
     expect(publicCard?.actualOutput).toBeDefined();
 
     // Hidden tests #2..#7 NEVER leak input, expectedOutput, actualOutput, or stderr
-    const hiddenCards = failRes.submission.test_results.filter((r) => !r.isSample);
+    const hiddenCards = failSaved.submission.test_results.filter((r) => !r.isSample);
     expect(hiddenCards.length).toBe(6);
     for (const h of hiddenCards) {
       expect(h.input).toBeUndefined();
@@ -628,74 +701,81 @@ describe("Automated C++ Grading, Output Normalization, Diagnostics & XP Idempote
       const out = await runCompiledWasmForTest(okMod, tc.input_data);
       okRuns.push({ testCaseId: tc.id, status: "Accepted" as const, stdout: out, stderr: "", timeMs: 4, memoryKb: 512 });
     }
-    const pass1 = gradeWasmSubmission({
+    const pass1Graded = gradeWasmSubmissionStateless({
       db,
-      userId: "u_grade",
       exerciseId: ex.id,
-      xpReward: ex.xp_reward,
-      language: "cpp",
-      sourceCode: okCode,
       compileFailed: false,
       compileOutput: "",
       runs: okRuns,
     });
+    const pass1 = recordExerciseSubmissionState(localState, {
+      exerciseId: ex.id,
+      exerciseSlug: ex.slug,
+      exerciseCode: ex.code,
+      exerciseTitle: ex.title,
+      xpReward: ex.xp_reward,
+      language: "cpp",
+      sourceCode: okCode,
+      status: pass1Graded.status,
+      passedTests: pass1Graded.passed_tests,
+      totalTests: pass1Graded.total_tests,
+      executionTimeMs: pass1Graded.execution_time_ms,
+      memoryUsedKb: pass1Graded.memory_used_kb,
+      compilerOutput: pass1Graded.compiler_output,
+      stderr: pass1Graded.stderr,
+      stdout: pass1Graded.stdout,
+      testResults: pass1Graded.test_results,
+    });
+    localState = pass1.nextState;
 
     expect(pass1.submission.status).toBe("Accepted");
     expect(pass1.submission.passed_tests).toBe(7);
     expect(pass1.submission.total_tests).toBe(7);
-    expect(pass1.submission.xp_awarded).toBe(ex.xp_reward);
+    expect(pass1.xpAwarded).toBe(ex.xp_reward);
+    expect(localState.xp).toBeGreaterThanOrEqual(ex.xp_reward);
+    expect(localState.bugsFixedCount).toBe(1);
 
-    const profileAfterPass1 = db
-      .prepare("SELECT xp, bugs_fixed_count FROM profiles WHERE id = 'u_grade'")
-      .get() as { xp: number; bugs_fixed_count: number };
-    expect(profileAfterPass1.xp).toBeGreaterThanOrEqual(ex.xp_reward);
-    expect(profileAfterPass1.bugs_fixed_count).toBe(1);
+    const xpAfterPass1 = localState.xp;
 
-    // 3) Re-submitting Accepted solution a 2nd time -> XP strictly 0 and profile XP unchanged!
-    const pass2 = gradeWasmSubmission({
-      db,
-      userId: "u_grade",
+    // 3) Re-submitting Accepted solution a 2nd time -> XP strictly 0 and total XP unchanged!
+    const pass2 = recordExerciseSubmissionState(localState, {
       exerciseId: ex.id,
+      exerciseSlug: ex.slug,
+      exerciseCode: ex.code,
+      exerciseTitle: ex.title,
       xpReward: ex.xp_reward,
       language: "cpp",
       sourceCode: okCode,
-      compileFailed: false,
-      compileOutput: "",
-      runs: okRuns,
+      status: pass1Graded.status,
+      passedTests: pass1Graded.passed_tests,
+      totalTests: pass1Graded.total_tests,
+      executionTimeMs: pass1Graded.execution_time_ms,
+      memoryUsedKb: pass1Graded.memory_used_kb,
+      compilerOutput: pass1Graded.compiler_output,
+      stderr: pass1Graded.stderr,
+      stdout: pass1Graded.stdout,
+      testResults: pass1Graded.test_results,
     });
+    localState = pass2.nextState;
 
     expect(pass2.submission.status).toBe("Accepted");
-    expect(pass2.submission.passed_tests).toBe(7);
-    expect(pass2.submission.xp_awarded).toBe(0);
+    expect(pass2.xpAwarded).toBe(0);
+    expect(localState.xp).toBe(xpAfterPass1);
 
-    const profileAfterPass2 = db
-      .prepare("SELECT xp FROM profiles WHERE id = 'u_grade'")
-      .get() as { xp: number };
-    expect(profileAfterPass2.xp).toBe(profileAfterPass1.xp);
-
-    // 4) Incomplete runs (skipping hidden tests), TLE, and Compilation Error never grant XP
-    const partialRes = gradeWasmSubmission({
+    // 4) Incomplete runs, TLE, and Compilation Error never grant XP
+    const partialRes = gradeWasmSubmissionStateless({
       db,
-      userId: "u_grade",
       exerciseId: ex.id,
-      xpReward: ex.xp_reward,
-      language: "cpp",
-      sourceCode: okCode,
       compileFailed: false,
       compileOutput: "",
       runs: [okRuns[0]],
     });
-    expect(partialRes.submission.status).toBe("Runtime Error");
-    expect(partialRes.submission.passed_tests).toBe(1);
-    expect(partialRes.submission.xp_awarded).toBe(0);
+    expect(partialRes.status).toBe("Runtime Error");
+    expect(partialRes.passed_tests).toBe(1);
 
-    const tleRes = gradeWasmSubmission({
+    const tleRes = gradeWasmSubmissionStateless({
       db,
-      userId: "u_grade",
       exerciseId: ex.id,
-      xpReward: ex.xp_reward,
-      language: "cpp",
-      sourceCode: "int main(){ while(true){} }",
       compileFailed: false,
       compileOutput: "",
       runs: testCases.map((tc) => ({
@@ -707,29 +787,18 @@ describe("Automated C++ Grading, Output Normalization, Diagnostics & XP Idempote
         memoryKb: null,
       })),
     });
-    expect(tleRes.submission.status).toBe("Time Limit Exceeded");
-    expect(tleRes.submission.passed_tests).toBe(0);
-    expect(tleRes.submission.xp_awarded).toBe(0);
+    expect(tleRes.status).toBe("Time Limit Exceeded");
+    expect(tleRes.passed_tests).toBe(0);
 
-    const ceRes = gradeWasmSubmission({
+    const ceRes = gradeWasmSubmissionStateless({
       db,
-      userId: "u_grade",
       exerciseId: ex.id,
-      xpReward: ex.xp_reward,
-      language: "cpp",
-      sourceCode: "int main(){ int a }",
       compileFailed: true,
       compileOutput: "main.cpp:1:18: error: expected ';'",
       runs: [],
     });
-    expect(ceRes.submission.status).toBe("Compilation Error");
-    expect(ceRes.submission.xp_awarded).toBe(0);
-
-    // Verify all 6 submissions are saved in submission history
-    const subCount = db
-      .prepare("SELECT COUNT(*) as c FROM submissions WHERE user_id = 'u_grade' AND exercise_id = 'ex-001'")
-      .get() as { c: number };
-    expect(subCount.c).toBe(6);
+    expect(ceRes.status).toBe("Compilation Error");
+    expect(localState.submissions).toHaveLength(3);
   }, 60000);
 });
 
@@ -947,5 +1016,270 @@ int main() {
       context: { mode: "explain" },
     });
     expect(normName).toContain("normalizeName");
+  });
+});
+
+describe("Vercel Serverless Compatibility & Curriculum Seed Integrity", () => {
+  it("resolves SQLite path to os.tmpdir() on Vercel Serverless and seeds all 4 quizzes + questions cleanly", () => {
+    const prevVercel = process.env.VERCEL;
+    const prevCustom = process.env.CODELAB_SQLITE_PATH;
+    try {
+      delete process.env.CODELAB_SQLITE_PATH;
+      process.env.VERCEL = "1";
+      const resolved = resolveDbFilePath();
+      expect(resolved).toBe(path.join(os.tmpdir(), "codelab.db"));
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevCustom === undefined) delete process.env.CODELAB_SQLITE_PATH;
+      else process.env.CODELAB_SQLITE_PATH = prevCustom;
+    }
+
+    const db = createTestDb();
+    const quizCount = (db.prepare("SELECT COUNT(*) as c FROM quizzes").get() as { c: number }).c;
+    const questionCount = (db.prepare("SELECT COUNT(*) as c FROM quiz_questions").get() as { c: number }).c;
+    const expectedQuestions = SEED_QUIZZES.reduce((sum, q) => sum + q.questions.length, 0);
+    expect(quizCount).toBe(SEED_QUIZZES.length);
+    expect(questionCount).toBe(expectedQuestions);
+    expect(getDbEpoch(db)).toMatch(/^ep_[a-f0-9]+$/);
+  });
+});
+
+describe("Upgraded Broad Smart AI Tutor: Live Solver, Extended CS KB, Inline Code & No Lesson Hijack", () => {
+  it("computes real exact results via Live Solver (base conversion, primality, GCD/LCM, TLE Big-O, ASCII, factorial)", () => {
+    expect(
+      generateOfflineTutorReply({ message: "đổi 42 sang nhị phân", context: { mode: "explain" } })
+    ).toContain("101010");
+
+    expect(
+      generateOfflineTutorReply({ message: "đổi 255 sang hệ 16", context: { mode: "explain" } })
+    ).toContain("FF");
+
+    expect(
+      generateOfflineTutorReply({ message: "101101 nhị phân bằng bao nhiêu", context: { mode: "explain" } })
+    ).toContain("45");
+
+    const gcdRes = generateOfflineTutorReply({ message: "UCLN của 48 và 18 là bao nhiêu?", context: { mode: "explain" } });
+    expect(gcdRes).toContain("6");
+    expect(gcdRes).toContain("144");
+
+    const primeRes = generateOfflineTutorReply({ message: "97 có phải số nguyên tố không?", context: { mode: "explain" } });
+    expect(primeRes).toContain("CÓ");
+
+    const tleRes = generateOfflineTutorReply({
+      message: "N = 10^5 dùng O(N^2) có bị TLE không?",
+      context: { mode: "explain" },
+    });
+    expect(tleRes).toContain("TLE");
+    expect(tleRes).toContain("O(N log N)");
+
+    expect(
+      generateOfflineTutorReply({ message: "mã ASCII của 'A'", context: { mode: "explain" } })
+    ).toContain("65");
+
+    expect(
+      generateOfflineTutorReply({ message: "10! bằng bao nhiêu?", context: { mode: "explain" } })
+    ).toContain("3628800");
+  });
+
+  it("answers broad CS, Advanced Algorithms, Web, Python, SQL, Git, OS & Vietnamese shorthand without ever hijacking unrelated lesson hints", () => {
+    const staleLessonCtx = {
+      lessonTitle: "Toán tử số học, chia lấy dư, so sánh và logic",
+      problemHints: ["Chữ số hàng trăm: n / 100"],
+      mode: "explain" as const,
+    };
+
+    const cases: Array<[string, string]> = [
+      ["Giải thích thuật toán Dijkstra trong C++", "priority_queue"],
+      ["DSU Union-Find và Kruskal hoạt động ra sao?", "unite"],
+      ["Quy hoạch động bài toán cái túi 0/1 Knapsack", "dp[j - w[i]]"],
+      ["Quản lý danh sách sinh viên bằng struct C++", "SinhVien"],
+      ["Kiểm tra năm nhuận trong C++", "400"],
+      ["So sánh Python và C++", "List comprehension"],
+      ["SQL INNER JOIN và LEFT JOIN khác nhau thế nào?", "LEFT JOIN"],
+      ["React useState và useEffect dùng sao?", "useState"],
+      ["Stack và Heap trong bộ nhớ khác nhau gì?", "Heap"],
+      ["Git push và xử lý conflict thế nào?", "git commit"],
+      ["qhd là gì?", "Quy hoạch động"],
+      ["dslk trong C++", "Node"],
+    ];
+
+    for (const [q, expected] of cases) {
+      const reply = generateOfflineTutorReply({ message: q, context: staleLessonCtx });
+      expect(reply.toLowerCase()).toContain(expected.toLowerCase());
+      expect(reply).not.toContain("Chữ số hàng trăm: n / 100");
+    }
+
+    // Even a completely unknown topic in explain mode must NOT dump unrelated lesson hint!
+    const unknownReply = generateOfflineTutorReply({
+      message: "làm sao nấu phở bò Hà Nội ngon?",
+      context: staleLessonCtx,
+    });
+    expect(unknownReply).not.toContain("Chữ số hàng trăm: n / 100");
+  });
+
+  it("automatically extracts and debugs raw C++ code pasted directly inside chat message without clicking Attach Code", () => {
+    const rawPastedMessage = `Giúp mình xem lỗi đoạn code này với:
+#include <iostream>
+using namespace std;
+int main() {
+    int n = 5;
+    if (n = 3) cout >> n;
+    while (true) {}
+}`;
+    const reply = generateOfflineTutorReply({
+      message: rawPastedMessage,
+      context: { mode: "debug" },
+    });
+    expect(reply).toContain("cout");
+    expect(reply).toContain("Vòng lặp vô hạn");
+  });
+
+  it("preserves multi-turn conversation history even when no API key is configured", async () => {
+    const prevG = process.env.GEMINI_API_KEY;
+    const prevGo = process.env.GOOGLE_API_KEY;
+    const prevC = process.env.AI_COMPATIBLE_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.AI_COMPATIBLE_API_KEY;
+    try {
+      const res = await askAiCodingTutor({
+        message: "những lỗi thường gặp nhất là gì?",
+        history: [
+          { role: "user", content: "Giải thích thuật toán Dijkstra trong C++" },
+          { role: "assistant", content: "### Thuật toán Dijkstra — Tìm đường đi ngắn nhất" },
+        ],
+        context: { mode: "explain" },
+      });
+      expect(res.providerMode).toBe("offline");
+      expect(res.reply).toContain("Dijkstra");
+      expect(res.reply).toContain("trọng số âm");
+    } finally {
+      if (prevG !== undefined) process.env.GEMINI_API_KEY = prevG;
+      if (prevGo !== undefined) process.env.GOOGLE_API_KEY = prevGo;
+      if (prevC !== undefined) process.env.AI_COMPATIBLE_API_KEY = prevC;
+    }
+  });
+});
+
+describe("Upgraded Limits, Multimodal Vision, Problem-to-Algorithm Architect & Multi-Language Analysis", () => {
+  const sampleTinyPng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+  it("raises AI question/code/image limits cleanly", () => {
+    expect(MAX_AI_MESSAGE_CHARS).toBe(30_000);
+    expect(MAX_AI_CODE_CHARS).toBe(80_000);
+    expect(MAX_AI_IMAGES_PER_MESSAGE).toBe(3);
+  });
+
+  it("forwards attached images to Gemini Vision runner and handles image messages gracefully offline", async () => {
+    let capturedImagesCount = 0;
+    const visionRes = await askAiCodingTutor({
+      message: "Đọc lỗi trong ảnh chụp màn hình này giúp mình",
+      history: [],
+      context: {
+        mode: "debug",
+        images: [{ dataUrl: sampleTinyPng, mimeType: "image/png", name: "err.png" }],
+      },
+      customApiKey: "AIzaFakeTestVisionKey123456",
+      customProvider: "gemini",
+      geminiRunner: {
+        async generate(params) {
+          capturedImagesCount = params.images?.length ?? 0;
+          return { text: "Đã đọc ảnh thành công: dòng 5 thiếu dấu chấm phẩy.", interactionId: "int_vis_1" };
+        },
+      },
+    });
+    expect(capturedImagesCount).toBe(1);
+    expect(visionRes.providerMode).toBe("gemini");
+    expect(visionRes.provider).toContain("Vision");
+    expect(visionRes.reply).toContain("Đã đọc ảnh thành công");
+
+    // Offline image-only fallback clearly explains Vision option and 30K text paste
+    const offlineImgOnly = generateOfflineTutorReply({
+      message: "Hãy đọc kỹ hình ảnh tôi vừa gửi, nhận diện nội dung/code/đề bài hoặc lỗi trong ảnh",
+      context: {
+        mode: "explain",
+        images: [{ dataUrl: sampleTinyPng, mimeType: "image/png", name: "shot.png" }],
+      },
+    });
+    expect(offlineImgOnly).toContain("Đã nhận 1 hình ảnh");
+    expect(offlineImgOnly).toContain("30.000 ký tự");
+  });
+
+  it("solves live quadratic equations, bitwise expressions, and safe arithmetic expressions", () => {
+    const quad = generateOfflineTutorReply({
+      message: "Giải phương trình x^2 - 5x + 6 = 0",
+      context: { mode: "explain" },
+    });
+    expect(quad).toContain("Delta");
+    expect(quad).toContain("x₁ = 2");
+    expect(quad).toContain("x₂ = 3");
+
+    const bitAnd = generateOfflineTutorReply({
+      message: "Tính giá trị bitwise 15 & 6",
+      context: { mode: "explain" },
+    });
+    expect(bitAnd).toContain("**`6`**");
+    expect(bitAnd).toContain("110");
+
+    const bitShift = generateOfflineTutorReply({
+      message: "1 << 10 bằng bao nhiêu",
+      context: { mode: "explain" },
+    });
+    expect(bitShift).toContain("1024");
+
+    const arith = generateOfflineTutorReply({
+      message: "tính (25 + 17) * 8",
+      context: { mode: "explain" },
+    });
+    expect(arith).toContain("336");
+  });
+
+  it("designs algorithms, Big-O complexity, data types & C++17 skeleton for arbitrary pasted problem statements", () => {
+    const freshProblem = `
+      Cho mảng A gồm N phần tử nguyên dương (N <= 10^5, A[i] <= 10^9) và Q truy vấn (Q <= 10^5).
+      Mỗi truy vấn thuộc một trong 2 loại:
+      1. Cập nhật giá trị tại vị trí i thành v.
+      2. Tính tổng đoạn [L, R] từ vị trí L đến R.
+      Hãy phân tích thuật toán tối ưu?
+    `;
+    const blueprint = generateOfflineTutorReply({
+      message: freshProblem,
+      context: { mode: "hint" },
+    });
+    expect(blueprint).toContain("Phân tích đề bài & Kiến trúc thuật toán");
+    expect(blueprint).toContain("long long");
+    expect(blueprint).toContain("Segment Tree");
+    expect(blueprint).toContain("O(N log N)");
+  });
+
+  it("detects common JavaScript and Python bugs offline automatically", () => {
+    const jsCode = `
+async function load() {
+  const arr = [10, 2, 30];
+  arr.sort();
+  const res = await fetch('/api/test');
+  const data = res.json();
+  if (data == null) console.log(arr);
+}`;
+    const jsReply = generateOfflineTutorReply({
+      message: `Xem lỗi JS giúp mình:\n${jsCode}`,
+      context: { mode: "debug", courseLanguage: "javascript" },
+    });
+    expect(jsReply).toContain("arr.sort()");
+    expect(jsReply).toContain("await");
+
+    const pyCode = `
+def add_item(x, items=[]):
+    items.append(x)
+    return items
+for i in range(10):
+    print(i)`;
+    const pyReply = generateOfflineTutorReply({
+      message: `Tìm lỗi Python này:\n${pyCode}`,
+      context: { mode: "debug" },
+    });
+    expect(pyReply).toContain("Tham số mặc định kiểu mutable");
   });
 });
