@@ -1,11 +1,13 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Code2,
+  Cpu,
   Download,
   FileCode2,
   FolderOpen,
+  Globe,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -20,10 +22,24 @@ import {
   type AiErrorContext,
   type AiExecutionContext,
 } from "@/components/editor/CodePlayground";
+import { WebSandboxPlayground } from "@/components/editor/WebSandboxPlayground";
 import { AiTutorDrawer } from "@/components/ai/AiTutorDrawer";
 import { Badge, Button } from "@/components/ui/primitives";
 import { languageBadgeClasses, languageLabel } from "@/lib/utils";
+import {
+  buildExportableHtmlFile,
+  DEFAULT_WEB_FILES,
+  readStoredWebFiles,
+  WEB_SANDBOX_TEMPLATES,
+  writeStoredWebFiles,
+  type WebProjectFiles,
+  type WebSandboxTemplate,
+} from "@/lib/web-sandbox";
 import type { CourseLanguage } from "@/types/codelab";
+
+type SandboxMode = "web" | "cpp";
+
+const STORAGE_MODE_KEY = "codelab:sandbox:mode:v1";
 
 interface SandboxFile {
   id: string;
@@ -239,6 +255,12 @@ function createInitialFiles(): SandboxFile[] {
 export default function FreeformPlaygroundPage() {
   const { toast } = useToast();
 
+  const [sandboxMode, setSandboxMode] = useState<SandboxMode>("web");
+  const [webFiles, setWebFiles] = useState<WebProjectFiles>(DEFAULT_WEB_FILES);
+  const [webDefaultFiles, setWebDefaultFiles] = useState<WebProjectFiles>(DEFAULT_WEB_FILES);
+  const [webConsoleError, setWebConsoleError] = useState<string | null>(null);
+  const [webRunTrigger, setWebRunTrigger] = useState(0);
+
   const [files, setFiles] = useState<SandboxFile[]>(() => createInitialFiles());
   const [activeId, setActiveId] = useState<string>("sandbox-default-cpp");
   const [hydrated, setHydrated] = useState(false);
@@ -253,10 +275,22 @@ export default function FreeformPlaygroundPage() {
   const [newName, setNewName] = useState("");
   const [newLang, setNewLang] = useState<CourseLanguage>("cpp");
 
-  // Restore saved scratchpad files from localStorage once on mount
+  // Restore saved scratchpad files & Web 3-file project from localStorage once on mount (SSR-safe)
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
       try {
+        const params = new URLSearchParams(window.location.search);
+        const queryMode = params.get("mode");
+        const savedMode = localStorage.getItem(STORAGE_MODE_KEY);
+        if (queryMode === "cpp" || queryMode === "web") {
+          setSandboxMode(queryMode);
+        } else if (savedMode === "cpp" || savedMode === "web") {
+          setSandboxMode(savedMode);
+        }
+
+        const storedWeb = readStoredWebFiles();
+        setWebFiles(storedWeb);
+
         const raw = localStorage.getItem(STORAGE_FILES_KEY);
         const savedActive = localStorage.getItem(STORAGE_ACTIVE_KEY);
         if (raw) {
@@ -278,19 +312,21 @@ export default function FreeformPlaygroundPage() {
     return () => cancelAnimationFrame(frame);
   }, []);
 
-  // Persist scratchpad files automatically to localStorage
+  // Persist scratchpad files & mode automatically to localStorage
   useEffect(() => {
     if (!hydrated) return;
     const timer = setTimeout(() => {
       try {
+        localStorage.setItem(STORAGE_MODE_KEY, sandboxMode);
         localStorage.setItem(STORAGE_FILES_KEY, JSON.stringify(files));
         localStorage.setItem(STORAGE_ACTIVE_KEY, activeId);
+        writeStoredWebFiles(webFiles);
       } catch {
         // ignore quota errors
       }
     }, 300);
     return () => clearTimeout(timer);
-  }, [files, activeId, hydrated]);
+  }, [sandboxMode, files, activeId, webFiles, hydrated]);
 
   const activeFile = files.find((f) => f.id === activeId) ?? files[0];
 
@@ -360,7 +396,30 @@ export default function FreeformPlaygroundPage() {
     toast({ title: `Đã nạp mẫu: ${tpl.title}`, variant: "info" });
   };
 
+  const handleApplyWebTemplate = (tpl: WebSandboxTemplate) => {
+    setWebFiles(tpl.files);
+    setWebDefaultFiles(tpl.files);
+    setWebRunTrigger((c) => c + 1);
+    setMobileSidebarOpen(false);
+    toast({ title: `Đã nạp mẫu Web: ${tpl.title}`, variant: "info" });
+  };
+
   const handleDownloadFile = () => {
+    if (sandboxMode === "web") {
+      const htmlBundle = buildExportableHtmlFile(webFiles);
+      const blob = new Blob([htmlBundle], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "codelab-web-sandbox.html";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast({ title: "Đã tải xuống codelab-web-sandbox.html", variant: "success" });
+      return;
+    }
+
     const blob = new Blob([activeFile.code], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -373,130 +432,195 @@ export default function FreeformPlaygroundPage() {
     toast({ title: `Đã tải xuống ${activeFile.name}`, variant: "success" });
   };
 
+  const combinedWebCodeForAi = useMemo(
+    () =>
+      `<!-- index.html -->\n${webFiles.html}\n\n/* style.css */\n${webFiles.css}\n\n// script.js\n${webFiles.js}`,
+    [webFiles]
+  );
+
+  const webErrorContextForAi: AiErrorContext | null = useMemo(
+    () =>
+      webConsoleError
+        ? {
+            status: "Runtime Error",
+            stderr: webConsoleError,
+          }
+        : null,
+    [webConsoleError]
+  );
+
   const defaultTemplateForLang =
     SANDBOX_TEMPLATES.find((t) => t.language === activeFile.language)?.code ?? SANDBOX_TEMPLATES[0].code;
 
-  const sidebarBodyContent = (
-    <>
-      <div className="flex-1 overflow-y-auto p-3 space-y-4">
-        {/* New file quick form */}
-        {creating && (
-          <form
-            onSubmit={handleCreateFile}
-            className="rounded-xl border border-blue-500/35 bg-white dark:bg-slate-900 p-3 space-y-2 shadow-xs"
-          >
-            <p className="text-xs font-bold text-blue-600 dark:text-blue-400">Tạo tệp tự code mới</p>
-            <input
-              type="text"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder="Ví dụ: test_map.cpp"
-              autoFocus
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-base sm:text-xs outline-none focus:border-blue-500"
-            />
-            <select
-              value={newLang}
-              onChange={(e) => setNewLang(e.target.value as CourseLanguage)}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-semibold"
-              aria-label="Ngôn ngữ tệp mới"
-            >
-              <option value="cpp">C++17 (Clang WASM · bits/stdc++.h)</option>
-              <option value="html">HTML5 (Live Preview)</option>
-              <option value="css">CSS3 (Live Preview)</option>
-              <option value="javascript">JavaScript (ES6+ Console)</option>
-            </select>
-            <div className="flex items-center justify-end gap-1.5">
-              <Button type="button" size="sm" variant="ghost" onClick={() => setCreating(false)}>
-                Hủy
-              </Button>
-              <Button type="submit" size="sm" variant="primary">
-                Tạo
-              </Button>
-            </div>
-          </form>
-        )}
-
-        {/* User local files */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-              <FolderOpen className="h-3.5 w-3.5" /> Tệp của tôi ({files.length})
-            </span>
+  const sidebarBodyContent =
+    sandboxMode === "web" ? (
+      <>
+        <div className="flex-1 overflow-y-auto p-3 space-y-4">
+          <div className="rounded-xl border border-orange-500/25 bg-orange-500/5 p-3 space-y-1.5">
+            <p className="text-xs font-bold text-orange-600 dark:text-orange-400 flex items-center gap-1.5">
+              <Globe className="h-3.5 w-3.5" /> Chế độ Web (HTML / CSS / JS)
+            </p>
+            <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+              Gộp tự động <code className="font-mono">index.html</code>,{" "}
+              <code className="font-mono">style.css</code> và{" "}
+              <code className="font-mono">script.js</code> để chạy trực tiếp trong trình duyệt — kèm Live Preview &amp; Console bắt lỗi theo thời gian thực.
+            </p>
           </div>
-          <div className="space-y-1">
-            {files.map((file) => {
-              const isActive = file.id === activeFile.id;
-              return (
-                <div
-                  key={file.id}
-                  onClick={() => {
-                    setActiveId(file.id);
-                    setMobileSidebarOpen(false);
-                  }}
-                  className={`group flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs cursor-pointer transition-colors ${
-                    isActive
-                      ? "bg-blue-600/15 text-blue-700 dark:text-blue-300 font-bold border border-blue-500/25"
-                      : "hover:bg-slate-200/60 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-300 border border-transparent"
-                  }`}
+
+          <div className="space-y-1.5">
+            <p className="px-1 text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-amber-500" /> Mẫu Web 3-file ({WEB_SANDBOX_TEMPLATES.length})
+            </p>
+            <div className="space-y-1.5">
+              {WEB_SANDBOX_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => handleApplyWebTemplate(tpl)}
+                  className="w-full rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-3 py-2.5 text-left text-xs hover:border-blue-500/50 transition-colors cursor-pointer space-y-1"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate font-mono">{file.name}</span>
+                  <p className="font-semibold text-slate-800 dark:text-slate-200 leading-snug">
+                    {tpl.title}
+                  </p>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">{tpl.description}</p>
+                  <div className="flex items-center gap-1.5 pt-0.5 text-[10px] font-mono text-slate-400">
+                    <span className="text-orange-500">index.html</span>
+                    <span>·</span>
+                    <span className="text-cyan-500">style.css</span>
+                    <span>·</span>
+                    <span className="text-amber-500">script.js</span>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <span className="text-[10px] font-sans opacity-70 uppercase">
-                      {languageLabel(file.language)}
-                    </span>
-                    {files.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteFile(file.id);
-                        }}
-                        className="opacity-70 lg:opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-500 p-0.5 cursor-pointer"
-                        aria-label={`Xóa tệp ${file.name}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
-        {/* Starter templates */}
-        <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
-          <p className="px-1 text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-            <Sparkles className="h-3.5 w-3.5 text-amber-500" /> Mẫu thử nhanh
-          </p>
-          <div className="space-y-1">
-            {SANDBOX_TEMPLATES.map((tpl) => (
-              <button
-                key={tpl.id}
-                type="button"
-                onClick={() => handleApplyTemplate(tpl)}
-                className="w-full rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-2.5 py-2 text-left text-xs hover:border-blue-500/50 transition-colors cursor-pointer"
+        <div className="border-t border-slate-200 dark:border-slate-800 p-2.5 text-[10px] text-slate-500 leading-relaxed">
+          Chạy 100% cục bộ trên trình duyệt qua <code className="font-mono text-blue-500">iframe sandbox</code>, tự động lưu vào <code className="font-mono">localStorage</code>. Nhấn <kbd className="font-mono">Ctrl+Enter</kbd> để chạy ngay!
+        </div>
+      </>
+    ) : (
+      <>
+        <div className="flex-1 overflow-y-auto p-3 space-y-4">
+          {/* New file quick form */}
+          {creating && (
+            <form
+              onSubmit={handleCreateFile}
+              className="rounded-xl border border-blue-500/35 bg-white dark:bg-slate-900 p-3 space-y-2 shadow-xs"
+            >
+              <p className="text-xs font-bold text-blue-600 dark:text-blue-400">Tạo tệp tự code mới</p>
+              <input
+                type="text"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="Ví dụ: test_map.cpp"
+                autoFocus
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-base sm:text-xs outline-none focus:border-blue-500"
+              />
+              <select
+                value={newLang}
+                onChange={(e) => setNewLang(e.target.value as CourseLanguage)}
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs font-semibold"
+                aria-label="Ngôn ngữ tệp mới"
               >
-                <p className="font-semibold text-slate-800 dark:text-slate-200 leading-snug">
-                  {tpl.title}
-                </p>
-                <p className="text-[10px] text-slate-500 mt-0.5 font-mono">{tpl.fileName}</p>
-              </button>
-            ))}
+                <option value="cpp">C++17 (Clang WASM · bits/stdc++.h)</option>
+                <option value="html">HTML5 (Live Preview)</option>
+                <option value="css">CSS3 (Live Preview)</option>
+                <option value="javascript">JavaScript (ES6+ Console)</option>
+              </select>
+              <div className="flex items-center justify-end gap-1.5">
+                <Button type="button" size="sm" variant="ghost" onClick={() => setCreating(false)}>
+                  Hủy
+                </Button>
+                <Button type="submit" size="sm" variant="primary">
+                  Tạo
+                </Button>
+              </div>
+            </form>
+          )}
+
+          {/* User local files */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                <FolderOpen className="h-3.5 w-3.5" /> Tệp của tôi ({files.length})
+              </span>
+            </div>
+            <div className="space-y-1">
+              {files.map((file) => {
+                const isActive = file.id === activeFile.id;
+                return (
+                  <div
+                    key={file.id}
+                    onClick={() => {
+                      setActiveId(file.id);
+                      setMobileSidebarOpen(false);
+                    }}
+                    className={`group flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs cursor-pointer transition-colors ${
+                      isActive
+                        ? "bg-blue-600/15 text-blue-700 dark:text-blue-300 font-bold border border-blue-500/25"
+                        : "hover:bg-slate-200/60 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-300 border border-transparent"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate font-mono">{file.name}</span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="text-[10px] font-sans opacity-70 uppercase">
+                        {languageLabel(file.language)}
+                      </span>
+                      {files.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteFile(file.id);
+                          }}
+                          className="opacity-70 lg:opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-500 p-0.5 cursor-pointer"
+                          aria-label={`Xóa tệp ${file.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Starter templates */}
+          <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <p className="px-1 text-[11px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-amber-500" /> Mẫu thử nhanh
+            </p>
+            <div className="space-y-1">
+              {SANDBOX_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => handleApplyTemplate(tpl)}
+                  className="w-full rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/70 px-2.5 py-2 text-left text-xs hover:border-blue-500/50 transition-colors cursor-pointer"
+                >
+                  <p className="font-semibold text-slate-800 dark:text-slate-200 leading-snug">
+                    {tpl.title}
+                  </p>
+                  <p className="text-[10px] text-slate-500 mt-0.5 font-mono">{tpl.fileName}</p>
+                </button>
+              ))}
+            </div>
           </div>
         </div>
-      </div>
 
-      <div className="border-t border-slate-200 dark:border-slate-800 p-2.5 text-[10px] text-slate-500 leading-relaxed">
-        Mọi tệp tự lưu tự động trên trình duyệt. C++17 hỗ trợ sẵn{" "}
-        <code className="font-mono text-blue-500">#include &lt;bits/stdc++.h&gt;</code>, nhấn{" "}
-        <kbd className="font-mono">Ctrl+Enter</kbd> để chạy ngay!
-      </div>
-    </>
-  );
+        <div className="border-t border-slate-200 dark:border-slate-800 p-2.5 text-[10px] text-slate-500 leading-relaxed">
+          Mọi tệp tự lưu tự động trên trình duyệt. C++17 hỗ trợ sẵn{" "}
+          <code className="font-mono text-blue-500">#include &lt;bits/stdc++.h&gt;</code>, nhấn{" "}
+          <kbd className="font-mono">Ctrl+Enter</kbd> để chạy ngay!
+        </div>
+      </>
+    );
 
   return (
     <AppShell fullBleed>
@@ -526,36 +650,83 @@ export default function FreeformPlaygroundPage() {
           </button>
 
           <div className="flex items-center gap-2 min-w-0">
-            <Code2 className="hidden sm:block h-4 w-4 text-blue-500 shrink-0" />
-            <h1 className="hidden sm:block text-sm font-bold text-slate-900 dark:text-white truncate">
-              Tự code tự do (Sandbox)
+            <Code2 className="hidden md:block h-4 w-4 text-blue-500 shrink-0" />
+            <h1 className="hidden md:block text-sm font-bold text-slate-900 dark:text-white truncate">
+              Tự code (Sandbox)
             </h1>
-            <Badge className="hidden md:inline-flex border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-              Không cần bài tập · Chạy trực tiếp
-            </Badge>
-            <Badge className={`${languageBadgeClasses(activeFile.language)} truncate max-w-[140px] sm:max-w-none`}>
-              {activeFile.name}
-            </Badge>
+
+            {/* Sandbox Mode Switcher: Web (HTML/CSS/JS) vs C++17 (WASM) */}
+            <div
+              role="tablist"
+              aria-label="Chọn chế độ Sandbox"
+              className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sandboxMode === "web"}
+                onClick={() => setSandboxMode("web")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold transition-colors cursor-pointer ${
+                  sandboxMode === "web"
+                    ? "bg-white dark:bg-blue-600 text-blue-600 dark:text-white shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                <Globe className="h-3.5 w-3.5" />
+                <span>Web (HTML/CSS/JS)</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sandboxMode === "cpp"}
+                onClick={() => setSandboxMode("cpp")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold transition-colors cursor-pointer ${
+                  sandboxMode === "cpp"
+                    ? "bg-white dark:bg-blue-600 text-blue-600 dark:text-white shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                <span>C++17 (WASM)</span>
+              </button>
+            </div>
+
+            {sandboxMode === "cpp" && (
+              <Badge className={`hidden xl:inline-flex ${languageBadgeClasses(activeFile.language)} truncate max-w-[160px]`}>
+                {activeFile.name}
+              </Badge>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <Button size="sm" variant="outline" onClick={handleDownloadFile} title="Tải tệp mã nguồn về máy">
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Tải file</span>
-          </Button>
           <Button
             size="sm"
-            variant="primary"
-            onClick={() => {
-              setSidebarOpen(true);
-              setMobileSidebarOpen(true);
-              setCreating(true);
-            }}
+            variant="outline"
+            onClick={handleDownloadFile}
+            title={
+              sandboxMode === "web"
+                ? "Xuất toàn bộ HTML + CSS + JS thành 1 tệp .html"
+                : "Tải tệp mã nguồn về máy"
+            }
           >
-            <Plus className="h-3.5 w-3.5" /> <span className="hidden sm:inline">File mới</span>
-            <span className="sm:hidden">Mới</span>
+            <Download className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{sandboxMode === "web" ? "Tải HTML" : "Tải file"}</span>
           </Button>
+          {sandboxMode === "cpp" && (
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                setSidebarOpen(true);
+                setMobileSidebarOpen(true);
+                setCreating(true);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" /> <span className="hidden sm:inline">File mới</span>
+              <span className="sm:hidden">Mới</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -578,7 +749,8 @@ export default function FreeformPlaygroundPage() {
             <div className="relative z-10 flex h-full w-76 max-w-[85vw] flex-col border-r border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b1120] shadow-2xl">
               <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-3.5 py-3 bg-white dark:bg-[#0d1424]">
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                  <FolderOpen className="h-3.5 w-3.5 text-blue-500" /> Tệp &amp; Mẫu code
+                  <FolderOpen className="h-3.5 w-3.5 text-blue-500" />
+                  {sandboxMode === "web" ? "Mẫu Web (HTML/CSS/JS)" : "Tệp & Mẫu code"}
                 </span>
                 <button
                   type="button"
@@ -594,26 +766,37 @@ export default function FreeformPlaygroundPage() {
           </div>
         )}
 
-        {/* Full CodePlayground Editor + Input/Output/Live Preview */}
+        {/* Workspace Area: Web 3-tab Sandbox OR C++17 CodePlayground */}
         <div className="flex-1 min-w-0 min-h-0 overflow-hidden">
-          <CodePlayground
-            key={activeFile.id}
-            code={activeFile.code}
-            onChange={(nextCode) => updateActiveFile({ code: nextCode })}
-            defaultCode={defaultTemplateForLang}
-            language={activeFile.language}
-            allowLanguageSwitch
-            onLanguageChange={handleLanguageChange}
-            initialStdin={activeFile.stdin}
-            onOpenAiTutor={() => setAiOpen(true)}
-            onErrorContextChange={setErrorContext}
-            onExecutionContextChange={(ctx) => {
-              setExecutionContext(ctx);
-              if (ctx.stdin !== activeFile.stdin) {
-                updateActiveFile({ stdin: ctx.stdin });
-              }
-            }}
-          />
+          {sandboxMode === "web" ? (
+            <WebSandboxPlayground
+              files={webFiles}
+              defaultFiles={webDefaultFiles}
+              onChange={setWebFiles}
+              onOpenAiTutor={() => setAiOpen(true)}
+              onConsoleErrorsChange={setWebConsoleError}
+              runTrigger={webRunTrigger}
+            />
+          ) : (
+            <CodePlayground
+              key={activeFile.id}
+              code={activeFile.code}
+              onChange={(nextCode) => updateActiveFile({ code: nextCode })}
+              defaultCode={defaultTemplateForLang}
+              language={activeFile.language}
+              allowLanguageSwitch
+              onLanguageChange={handleLanguageChange}
+              initialStdin={activeFile.stdin}
+              onOpenAiTutor={() => setAiOpen(true)}
+              onErrorContextChange={setErrorContext}
+              onExecutionContextChange={(ctx) => {
+                setExecutionContext(ctx);
+                if (ctx.stdin !== activeFile.stdin) {
+                  updateActiveFile({ stdin: ctx.stdin });
+                }
+              }}
+            />
+          )}
         </div>
       </div>
 
@@ -621,11 +804,15 @@ export default function FreeformPlaygroundPage() {
       <AiTutorDrawer
         open={aiOpen}
         onClose={() => setAiOpen(false)}
-        language={activeFile.language}
-        contextTitle={`Sandbox Tự code · ${activeFile.name}`}
-        currentCode={activeFile.code}
-        executionContext={executionContext}
-        errorContext={errorContext}
+        language={sandboxMode === "web" ? "javascript" : activeFile.language}
+        contextTitle={
+          sandboxMode === "web"
+            ? "Sandbox Web (index.html · style.css · script.js)"
+            : `Sandbox Tự code · ${activeFile.name}`
+        }
+        currentCode={sandboxMode === "web" ? combinedWebCodeForAi : activeFile.code}
+        executionContext={sandboxMode === "web" ? null : executionContext}
+        errorContext={sandboxMode === "web" ? webErrorContextForAi : errorContext}
       />
     </AppShell>
   );

@@ -27,6 +27,15 @@ import { createTestDb, getDbEpoch, resolveDbFilePath } from "@/lib/db/sqlite";
 import { SEED_QUIZZES } from "@/lib/seed/quizzes-seed";
 import { computeLevelInfo } from "@/lib/levels";
 import {
+  buildCombinedWebSrcDoc,
+  buildExportableHtmlFile,
+  buildLessonWebSrcDoc,
+  DEFAULT_WEB_FILES,
+  readStoredWebFiles,
+  WEB_SANDBOX_MESSAGE_SOURCE,
+  WEB_SANDBOX_TEMPLATES,
+} from "@/lib/web-sandbox";
+import {
   aggregateWeakTopics,
   buildActivitySeries,
   completeLessonState,
@@ -1281,5 +1290,74 @@ for i in range(10):
       context: { mode: "debug" },
     });
     expect(pyReply).toContain("Tham số mặc định kiểu mutable");
+  });
+});
+
+describe("Browser Web Sandbox (HTML / CSS / JS) srcDoc & Console Bridge", () => {
+  it("combines index.html, style.css, script.js safely and escapes closing style/script tags", () => {
+    const doc = buildCombinedWebSrcDoc({
+      html: `<div id="box">Xin chào</div>`,
+      css: `body { color: red; } /* </style><script>alert(1)</script> */`,
+      js: `const s = "</script><img src=x>";\nconsole.log({ ok: true, s });`,
+      runId: "run-test-42",
+    });
+
+    expect(doc).toContain("<!DOCTYPE html>");
+    expect(doc).toContain('<div id="box">Xin chào</div>');
+    expect(doc).toContain("<\\/style");
+    expect(doc).toContain("<\\/script");
+    expect(doc).toContain(`"run-test-42"`);
+    expect(doc).toContain(WEB_SANDBOX_MESSAGE_SOURCE);
+    expect(doc).toContain('window.addEventListener("error"');
+    expect(doc).toContain('window.addEventListener("unhandledrejection"');
+    expect(doc).toContain("window.parent.postMessage");
+
+    // Verify computed LINE_OFFSET accurately aligns with first line of user script
+    const offsetMatch = doc.match(/var LINE_OFFSET = (\d+);/);
+    expect(offsetMatch).not.toBeNull();
+    const offset = Number(offsetMatch?.[1]);
+    const lines = doc.split("\n");
+    expect(lines[offset - 1]).toContain('const s = "<\\/script>');
+  });
+
+  it("wraps single-language HTML, CSS, and JavaScript lessons cleanly with DOM + Console support", () => {
+    const htmlDoc = buildLessonWebSrcDoc({
+      code: "<h1>Hello HTML5</h1>",
+      language: "html",
+      runId: "html-1",
+    });
+    expect(htmlDoc).toContain("<h1>Hello HTML5</h1>");
+    expect(htmlDoc).toContain(WEB_SANDBOX_MESSAGE_SOURCE);
+
+    const cssDoc = buildLessonWebSrcDoc({
+      code: ".course-card { border-radius: 16px; }",
+      language: "css",
+      runId: "css-1",
+    });
+    expect(cssDoc).toContain('class="course-card"');
+    expect(cssDoc).toContain(".course-card { border-radius: 16px; }");
+
+    const jsDoc = buildLessonWebSrcDoc({
+      code: 'document.getElementById("app").textContent = "DOM OK"; console.warn("hi");',
+      language: "javascript",
+      runId: "js-1",
+    });
+    expect(jsDoc).toContain('<div id="app"></div>');
+    expect(jsDoc).toContain('console.warn("hi")');
+  });
+
+  it("exports standalone HTML without internal bridge and provides SSR-safe default templates", () => {
+    expect(WEB_SANDBOX_TEMPLATES.length).toBeGreaterThanOrEqual(4);
+    expect(readStoredWebFiles()).toEqual(DEFAULT_WEB_FILES);
+
+    const exported = buildExportableHtmlFile({
+      html: "<h1>Export</h1>",
+      css: "h1 { color: blue; }",
+      js: 'console.log("standalone");',
+    });
+    expect(exported).toContain("<h1>Export</h1>");
+    expect(exported).toContain("h1 { color: blue; }");
+    expect(exported).toContain('console.log("standalone");');
+    expect(exported).not.toContain(WEB_SANDBOX_MESSAGE_SOURCE);
   });
 });

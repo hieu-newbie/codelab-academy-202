@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import type { OnMount } from "@monaco-editor/react";
 import {
   AlertCircle,
+  AlertTriangle,
   Bot,
   Check,
   CheckCircle2,
@@ -14,19 +15,28 @@ import {
   Eye,
   EyeOff,
   GripHorizontal,
+  Info,
   Loader2,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   Send,
   Terminal,
+  Trash2,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { useSystemStatus, useTheme, useToast } from "@/components/providers";
 import { AiModeBadgePill } from "@/components/ai/AiModeSettingsPanel";
 import { Badge, Button } from "@/components/ui/primitives";
 import { DEFAULT_EXECUTION_TIMEOUT_MS, runCppInBrowser } from "@/lib/cpp-wasm-runner";
 import { parseClangDiagnostics } from "@/lib/cpp-diagnostics";
+import {
+  buildLessonWebSrcDoc,
+  WEB_SANDBOX_MESSAGE_SOURCE,
+  type WebConsoleEntry,
+} from "@/lib/web-sandbox";
 import type { CourseLanguage, SubmissionStatus, TestCaseResult } from "@/types/codelab";
 
 const MonacoEditor = dynamic(() => import("@monaco-editor/react"), {
@@ -112,45 +122,8 @@ export function vietnameseVerdictLabel(status: SubmissionStatus | string): {
   }
 }
 
-function buildHtmlPreviewDoc(code: string, lang: CourseLanguage, runId: string): string {
-  if (lang === "html") {
-    return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><style>body{margin:0;padding:12px;font-family:system-ui,-apple-system,sans-serif;}</style></head><body>${code}</body></html>`;
-  }
-  if (lang === "css") {
-    return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><style>${code}</style></head><body>
-      <div class="course-card">
-        <span class="badge">CODELAB CSS Live</span>
-        <h3>Thẻ khóa học tương tác</h3>
-        <p>Chỉnh sửa CSS bên trái và bấm Chạy thử để quan sát Box Model, Flexbox và màu sắc thay đổi tức thì!</p>
-      </div>
-    </body></html>`;
-  }
-  const safeCode = JSON.stringify(code);
-  return `<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"></head><body><script>
-    (function() {
-      const runId = ${JSON.stringify(runId)};
-      const logs = [];
-      const errors = [];
-      const fmt = (v) => {
-        if (typeof v === 'string') return v;
-        try { return JSON.stringify(v); } catch { return String(v); }
-      };
-      console.log = (...args) => logs.push(args.map(fmt).join(' '));
-      console.info = (...args) => logs.push(args.map(fmt).join(' '));
-      console.warn = (...args) => logs.push('[WARN] ' + args.map(fmt).join(' '));
-      console.error = (...args) => errors.push(args.map(fmt).join(' '));
-      const start = performance.now();
-      try {
-        const fn = new Function(${safeCode});
-        fn();
-        const elapsed = Math.round(performance.now() - start);
-        parent.postMessage({ type: 'codelab-js-run', runId, ok: true, stdout: logs.join('\\n'), stderr: errors.join('\\n'), timeMs: elapsed }, '*');
-      } catch (err) {
-        const elapsed = Math.round(performance.now() - start);
-        parent.postMessage({ type: 'codelab-js-run', runId, ok: false, stdout: logs.join('\\n'), stderr: (err && err.message) ? err.message : String(err), timeMs: elapsed }, '*');
-      }
-    })();
-  </script></body></html>`;
+function isWebLanguage(lang: CourseLanguage): lang is "html" | "css" | "javascript" {
+  return lang === "html" || lang === "css" || lang === "javascript";
 }
 
 export function CodePlayground({
@@ -182,13 +155,19 @@ export function CodePlayground({
     setPrevInitialStdin(initialStdin);
     setStdin(initialStdin);
   }
+  const isWeb = isWebLanguage(language);
   const [fontSize, setFontSize] = useState(14);
   const [copied, setCopied] = useState(false);
   const [autoSavedAt, setAutoSavedAt] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"input" | "output" | "preview">(
     language === "html" || language === "css" ? "preview" : "output"
   );
-  const [bottomHeight, setBottomHeight] = useState(255);
+  const [prevLanguage, setPrevLanguage] = useState<CourseLanguage>(language);
+  if (prevLanguage !== language) {
+    setPrevLanguage(language);
+    setBottomTab(language === "html" || language === "css" ? "preview" : "output");
+  }
+  const [bottomHeight, setBottomHeight] = useState(270);
   const [output, setOutput] = useState<ExecutionOutputState>({
     status: "Idle",
     stdout: "",
@@ -203,12 +182,18 @@ export function CodePlayground({
     setOutput(externalOutput);
     setBottomTab("output");
   }
-  const [previewDoc, setPreviewDoc] = useState<string>(() =>
-    language === "html" || language === "css" ? buildHtmlPreviewDoc(code, language, "init") : ""
-  );
-  const [jsRunId, setJsRunId] = useState<string>("");
+
+  // Client-side Web Sandbox state (HTML5, CSS3, JavaScript)
+  const [previewDoc, setPreviewDoc] = useState<string>("");
+  const [webRunCounter, setWebRunCounter] = useState<number>(1);
+  const [webAutoRun, setWebAutoRun] = useState<boolean>(true);
+  const [webConsoleLogs, setWebConsoleLogs] = useState<WebConsoleEntry[]>([]);
 
   const activeRunIdRef = useRef<string>("");
+  const webLogSeqRef = useRef<number>(0);
+  const webLogsRef = useRef<WebConsoleEntry[]>([]);
+  const hasWebInitRunRef = useRef<boolean>(false);
+  const webConsoleEndRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
   const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
@@ -371,24 +356,100 @@ export function CodePlayground({
     return () => clearTimeout(timer);
   }, [code, defaultCode, storageKey]);
 
-  // Listen to JS sandbox iframe messages
+  // Execute Web code (HTML5 / CSS3 / JavaScript) safely inside isolated iframe srcDoc
+  const executeWebLesson = useCallback(
+    (targetCode: string, targetLang: "html" | "css" | "javascript", switchTab = false) => {
+      const runId = `lesson-web-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      activeRunIdRef.current = runId;
+      webLogsRef.current = [];
+      setWebConsoleLogs([]);
+      setPreviewDoc(buildLessonWebSrcDoc({ code: targetCode, language: targetLang, runId }));
+      setWebRunCounter((c) => c + 1);
+      if (switchTab) {
+        setBottomTab(targetLang === "javascript" ? "output" : "preview");
+      }
+      setOutput({
+        status: "Accepted",
+        stdout: "",
+        stderr: "",
+        compileOutput: "",
+        timeMs: 1,
+        memoryKb: null,
+        engineLabel: "Browser Sandbox",
+      });
+    },
+    []
+  );
+
+  // Initial mount run + debounced Auto-run (500ms) for HTML / CSS / JavaScript lessons
+  useEffect(() => {
+    if (!isWebLanguage(language)) {
+      hasWebInitRunRef.current = false;
+      return;
+    }
+    if (!hasWebInitRunRef.current) {
+      hasWebInitRunRef.current = true;
+      const frame = requestAnimationFrame(() => executeWebLesson(code, language, false));
+      return () => cancelAnimationFrame(frame);
+    }
+    if (!webAutoRun) return;
+    const timer = setTimeout(() => {
+      executeWebLesson(code, language, false);
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [code, language, webAutoRun, executeWebLesson]);
+
+  // Listen to unified iframe postMessage Console & Error Bridge
   useEffect(() => {
     const handler = (event: MessageEvent) => {
-      const payload = event.data;
-      if (!payload || payload.type !== "codelab-js-run") return;
-      if (payload.runId !== activeRunIdRef.current) return;
-      setOutput({
-        status: payload.ok ? "Accepted" : "Runtime Error",
-        stdout: payload.stdout || (payload.ok ? "(Chương trình chạy xong, không có console.log)" : ""),
-        stderr: payload.stderr || "",
-        compileOutput: "",
-        timeMs: payload.timeMs ?? 1,
-        memoryKb: null,
-      });
+      const data = event.data;
+      if (!data || data.source !== WEB_SANDBOX_MESSAGE_SOURCE) return;
+      if (data.runId !== activeRunIdRef.current) return;
+
+      if (data.kind === "clear") {
+        webLogsRef.current = [];
+        setWebConsoleLogs([]);
+        return;
+      }
+
+      if (data.kind === "console") {
+        webLogSeqRef.current += 1;
+        const entry: WebConsoleEntry = {
+          id: `wlog-${webLogSeqRef.current}`,
+          level: data.level || "log",
+          args: Array.isArray(data.args) ? data.args.map(String) : [String(data.args ?? "")],
+          timestamp: typeof data.timestamp === "string" ? data.timestamp : "",
+          line: typeof data.line === "number" ? data.line : undefined,
+          col: typeof data.col === "number" ? data.col : undefined,
+        };
+        const next = [...webLogsRef.current.slice(-249), entry];
+        webLogsRef.current = next;
+        setWebConsoleLogs(next);
+
+        const stdLines = next
+          .filter((l) => l.level !== "error")
+          .map((l) => (l.level === "warn" ? `[WARN] ${l.args.join(" ")}` : l.args.join(" ")));
+        const errLines = next
+          .filter((l) => l.level === "error")
+          .map((l) => `${l.line ? `[Dòng ${l.line}] ` : ""}${l.args.join(" ")}`);
+        setOutput((curr) => ({
+          ...curr,
+          status: errLines.length > 0 ? "Runtime Error" : "Accepted",
+          stdout: stdLines.join("\n"),
+          stderr: errLines.join("\n"),
+          engineLabel: "Browser Sandbox",
+        }));
+      }
     };
     window.addEventListener("message", handler);
     return () => window.removeEventListener("message", handler);
   }, []);
+
+  useEffect(() => {
+    if (bottomTab === "output" && isWeb) {
+      webConsoleEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [webConsoleLogs, bottomTab, isWeb]);
 
   // Resizable vertical drag between Monaco Editor and Output Panel
   useEffect(() => {
@@ -413,36 +474,8 @@ export function CodePlayground({
   const handleRun = useCallback(async () => {
     if (output.status === "Running") return;
 
-    if (language === "html" || language === "css") {
-      const runId = `${Date.now()}`;
-      setPreviewDoc(buildHtmlPreviewDoc(code, language, runId));
-      setBottomTab("preview");
-      setOutput({
-        status: "Accepted",
-        stdout: `Đã cập nhật Live Preview (${language.toUpperCase()}) trong trình duyệt.`,
-        stderr: "",
-        compileOutput: "",
-        timeMs: 1,
-        memoryKb: null,
-      });
-      return;
-    }
-
-    if (language === "javascript") {
-      const runId = `${Date.now()}-${Math.random()}`;
-      activeRunIdRef.current = runId;
-      setJsRunId(runId);
-      setBottomTab("output");
-      setOutput({
-        status: "Running",
-        stdout: "",
-        stderr: "",
-        compileOutput: "",
-        timeMs: null,
-        memoryKb: null,
-        progressMessage: "Đang thực thi JavaScript trong Sandbox...",
-      });
-      setPreviewDoc(buildHtmlPreviewDoc(code, "javascript", runId));
+    if (isWebLanguage(language)) {
+      executeWebLesson(code, language, true);
       return;
     }
 
@@ -524,7 +557,7 @@ export function CodePlayground({
         engineLabel: "Clang WASM",
       });
     }
-  }, [code, language, stdin, useJudge0, output.status, clearEditorMarkers]);
+  }, [code, language, stdin, useJudge0, output.status, clearEditorMarkers, executeWebLesson]);
 
   useEffect(() => {
     handleRunRef.current = () => {
@@ -610,7 +643,7 @@ export function CodePlayground({
           <select
             value={fontSize}
             onChange={(e) => setFontSize(Number(e.target.value))}
-            className="hidden sm:block w-[78px] shrink-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap"
+            className="hidden sm:block shrink-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap"
             aria-label="Cỡ chữ trình soạn thảo"
           >
             <option value={13}>13px</option>
@@ -650,7 +683,7 @@ export function CodePlayground({
             >
               <Bot className="h-3.5 w-3.5 text-blue-500" />
               <span>Hỏi AI</span>
-              <span className="hidden sm:inline-flex">
+              <span className="hidden 2xl:inline-flex">
                 <AiModeBadgePill />
               </span>
             </Button>
@@ -720,12 +753,13 @@ export function CodePlayground({
         <GripHorizontal className="h-3.5 w-3.5 text-slate-400" />
       </div>
 
-      {/* Bottom I/O & Live Preview Panel */}
+      {/* Bottom I/O, Console & Live Preview Panel */}
       <div style={{ height: bottomHeight }} className="flex flex-col shrink-0 bg-slate-50 dark:bg-[#090f1d]">
-        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-3 py-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200 dark:border-slate-800 px-3 py-1.5">
           <div className="flex items-center gap-1">
             {language === "cpp" && (
               <button
+                type="button"
                 onClick={() => setBottomTab("input")}
                 className={`rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
                   bottomTab === "input"
@@ -736,18 +770,9 @@ export function CodePlayground({
                 Input (stdin)
               </button>
             )}
-            <button
-              onClick={() => setBottomTab("output")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
-                bottomTab === "output"
-                  ? "bg-blue-600/15 text-blue-600 dark:text-blue-400"
-                  : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-              }`}
-            >
-              <Terminal className="h-3.5 w-3.5" /> Output
-            </button>
-            {(language === "html" || language === "css") && (
+            {isWeb && (
               <button
+                type="button"
                 onClick={() => setBottomTab("preview")}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
                   bottomTab === "preview"
@@ -758,16 +783,80 @@ export function CodePlayground({
                 <Eye className="h-3.5 w-3.5" /> Live Preview
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setBottomTab("output")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                bottomTab === "output"
+                  ? "bg-blue-600/15 text-blue-600 dark:text-blue-400"
+                  : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+              }`}
+            >
+              <Terminal className="h-3.5 w-3.5" /> {isWeb ? "Console" : "Output"}
+              {isWeb && webConsoleLogs.length > 0 && (
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono leading-none ${
+                    webConsoleLogs.some((l) => l.level === "error")
+                      ? "bg-rose-500/20 text-rose-500"
+                      : webConsoleLogs.some((l) => l.level === "warn")
+                      ? "bg-amber-500/20 text-amber-500"
+                      : "bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                  }`}
+                >
+                  {webConsoleLogs.length}
+                </span>
+              )}
+            </button>
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex items-center gap-1.5 text-xs">
+            {isWeb && (
+              <>
+                <label
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer select-none"
+                  title="Tự động chạy lại sau 500ms khi ngừng gõ"
+                >
+                  <input
+                    type="checkbox"
+                    checked={webAutoRun}
+                    onChange={(e) => setWebAutoRun(e.target.checked)}
+                    className="accent-blue-600 h-3 w-3 cursor-pointer"
+                  />
+                  <Zap className={`h-3 w-3 ${webAutoRun ? "text-amber-500" : "text-slate-400"}`} />
+                  <span className="hidden sm:inline">Auto-run</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => executeWebLesson(code, language, false)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:border-blue-500/40 cursor-pointer"
+                  title="Làm mới Live Preview (Reload)"
+                  aria-label="Làm mới Live Preview"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span className="hidden xl:inline">Reload</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    webLogsRef.current = [];
+                    setWebConsoleLogs([]);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:border-rose-500/40 cursor-pointer"
+                  title="Xóa toàn bộ log Console"
+                  aria-label="Xóa Console"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span className="hidden xl:inline">Xóa Console</span>
+                </button>
+              </>
+            )}
             {language === "cpp" && output.status === "Idle" && (
               <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-mono text-slate-400">
                 <Cpu className="h-3 w-3 text-emerald-500" />
                 {useJudge0 ? "Judge0 Sandbox" : "Clang WASM · Timeout 3s · Max 1MB"}
               </span>
             )}
-            {output.status !== "Idle" && (
+            {!isWeb && output.status !== "Idle" && (
               <StatusPill
                 status={output.status}
                 timeMs={output.timeMs}
@@ -793,7 +882,64 @@ export function CodePlayground({
             </div>
           )}
 
-          {bottomTab === "output" && (
+          {bottomTab === "output" && isWeb && (
+            <div className="h-full flex flex-col rounded-xl border border-slate-800 bg-[#0b1120] text-slate-100 overflow-hidden">
+              <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5 font-mono text-xs">
+                {webConsoleLogs.length === 0 ? (
+                  <p className="font-sans text-[11px] text-slate-400 italic px-1 py-2">
+                    Chưa có log Console nào. Bấm <strong>Run</strong> (hoặc bật <strong>Auto-run</strong>) và dùng{" "}
+                    <code className="font-mono text-slate-300">console.log(...)</code>,{" "}
+                    <code className="font-mono text-amber-400">console.warn(...)</code>,{" "}
+                    <code className="font-mono text-rose-400">console.error(...)</code> để xem kết quả theo thời gian thực.
+                  </p>
+                ) : (
+                  webConsoleLogs.map((entry) => {
+                    const rowClass =
+                      entry.level === "error"
+                        ? "border-rose-500/35 bg-rose-500/12 text-rose-200"
+                        : entry.level === "warn"
+                        ? "border-amber-500/35 bg-amber-500/12 text-amber-200"
+                        : entry.level === "info"
+                        ? "border-sky-500/30 bg-sky-500/10 text-sky-200"
+                        : "border-slate-800 bg-slate-900/70 text-slate-100";
+                    return (
+                      <div
+                        key={entry.id}
+                        className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 leading-relaxed ${rowClass}`}
+                      >
+                        <span className="mt-0.5 shrink-0">
+                          {entry.level === "error" ? (
+                            <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                          ) : entry.level === "warn" ? (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                          ) : entry.level === "info" ? (
+                            <Info className="h-3.5 w-3.5 text-sky-400" />
+                          ) : (
+                            <span className="text-slate-500 select-none">&gt;</span>
+                          )}
+                        </span>
+                        <pre className="flex-1 whitespace-pre-wrap break-words font-mono text-xs m-0">
+                          {entry.args.join(" ")}
+                        </pre>
+                        <div className="flex items-center gap-1.5 shrink-0 text-[10px] opacity-75">
+                          {entry.line && (
+                            <span className="rounded bg-rose-500/25 px-1.5 py-0.5 font-bold text-rose-200">
+                              Dòng {entry.line}
+                              {entry.col ? `:${entry.col}` : ""}
+                            </span>
+                          )}
+                          {entry.timestamp && <span className="hidden sm:inline">{entry.timestamp}</span>}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+                <div ref={webConsoleEndRef} />
+              </div>
+            </div>
+          )}
+
+          {bottomTab === "output" && !isWeb && (
             <div className="space-y-3 font-mono text-xs">
               {output.status === "Idle" && (
                 <p className="font-sans text-slate-500">
@@ -954,22 +1100,17 @@ export function CodePlayground({
             </div>
           )}
 
-          {bottomTab === "preview" && (language === "html" || language === "css") && (
+          {isWeb && previewDoc && (
             <iframe
-              title="CODELAB Live Preview Sandbox"
-              sandbox="allow-scripts"
+              key={webRunCounter}
+              title="CODELAB Web Live Preview Sandbox"
+              sandbox="allow-scripts allow-modals"
               srcDoc={previewDoc}
-              className="h-full w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white"
-            />
-          )}
-
-          {language === "javascript" && previewDoc && (
-            <iframe
-              key={jsRunId}
-              title="CODELAB JS Sandbox"
-              sandbox="allow-scripts"
-              srcDoc={previewDoc}
-              className="hidden"
+              className={
+                bottomTab === "preview"
+                  ? "h-full w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white"
+                  : "hidden"
+              }
             />
           )}
         </div>
